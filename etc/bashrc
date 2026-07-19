@@ -47,8 +47,12 @@ foamInstall=$HOME
 # foamInstall=~/$WM_PROJECT
 # foamInstall=/opt/$WM_PROJECT
 # foamInstall=/usr/local/$WM_PROJECT
-# Target GPU architecture (sm_120 = Blackwell compute 12.0; override in prefs.sh)
+# Target GPU architecture. WM_GPU_ARCH kept for reference; the build uses WM_GPU_GENCODE
+# (a multi-arch fatbin) so ONE binary runs across the CHAOS GPU fleet:
+#   sm_89  = RTX 4090 (Ada);  sm_120 = RTX 5090 / RTX PRO 6000 (Blackwell); +PTX forward-compat.
+# Override WM_GPU_GENCODE to build for a single arch (faster compile) on a dedicated box.
 export WM_GPU_ARCH=sm_120
+export WM_GPU_GENCODE="${WM_GPU_GENCODE:--gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120}"
 # END OF (NORMAL) USER EDITABLE PART
 ################################################################################
 

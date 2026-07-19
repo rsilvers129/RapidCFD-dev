@@ -10,7 +10,9 @@ c++WARN     = -Xcompiler -Wall -Xcompiler -Wextra -Xcompiler -Wno-unused-paramet
 # NOTE: On CUDA 12.8 / sm_120 (Blackwell), --use_fast_math and c++14 + aggressive
 # ptxas flags from the Antigravity dynamic-mesh work caused
 # cudaErrorInvalidDeviceFunction in Thrust kernels. Keep the proven flags.
-CC          = nvcc -Xptxas -dlcm=cg -std=c++11 -m64 -arch=$(WM_GPU_ARCH)
+# Multi-arch fatbin: one binary runs on RTX 4090 (sm_89), RTX 5090 / RTX PRO 6000
+# (sm_120), plus a compute_120 PTX for forward-compat. Override via WM_GPU_GENCODE.
+CC          = nvcc -Xptxas -dlcm=cg -std=c++11 -m64 $(WM_GPU_GENCODE)
 
 include $(RULES)/c++$(WM_COMPILE_OPTION)
 
