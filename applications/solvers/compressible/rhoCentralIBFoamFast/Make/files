@@ -1,0 +1,3 @@
+rhoCentralIBFoamFast.C
+
+EXE = $(RCPERF_BIN)/rhoCentralIBFoamFast
