@@ -346,7 +346,7 @@ struct bulletArgs
     int nBins;
 };
 
-template<bool BULLET, bool P_FROM_NEW_PSI>
+template<bool BULLET, bool P_FROM_NEW_PSI, bool BUDGET>
 __global__ void fusedUpdateKernel
 (
     const label nCells,
@@ -378,96 +378,133 @@ __global__ void fusedUpdateKernel
     const scalar Cv,
     const scalar R,
     unsigned long long* __restrict__ counts,   // rho(below,nonfinite), e(below,nonfinite)
-    const bulletArgs bl
+    const bulletArgs bl,
+    double* __restrict__ budgetPart            // [gridDim.x][NBQ] (budget.H), BUDGET only
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
-    if (c >= nCells) return;
-
-    // --- gather the flux divergence (deterministic order)
-    scalar sR = 0, sE = 0;
-    scalar sUx = 0, sUy = 0, sUz = 0;
-    for (label f = ownStart[c]; f < ownStart[c+1]; ++f)
+    double bq[NBQ];
+    if (BUDGET)
     {
-        sR += phi[f]; sE += phiEp[f];
-        const vec3 q = phiUp[f]; sUx += q.x; sUy += q.y; sUz += q.z;
+        #pragma unroll
+        for (int k = 0; k < NBQ; ++k) bq[k] = 0;
     }
-    for (label k = losortStart[c]; k < losortStart[c+1]; ++k)
+    if (c < nCells)
     {
-        const label f = losort[k];
-        sR -= phi[f]; sE -= phiEp[f];
-        const vec3 q = phiUp[f]; sUx -= q.x; sUy -= q.y; sUz -= q.z;
-    }
-    for (label k = bStart[c]; k < bStart[c+1]; ++k)
-    {
-        const label g = bFace[k];
-        sR += phiB[g]; sE += phiEpB[g];
-        const vec3 q = phiUpB[g]; sUx += q.x; sUy += q.y; sUz += q.z;
-    }
 
-    const scalar dtV = dt/V[c];
-
-    // --- density + counted floor (legacy: solve, then max(rho, rhoMin))
-    scalar r = rho[c] - dtV*sR;
-    if (!isfinite(r)) { atomicAdd(&counts[1], 1ULL); r = rhoMin; }
-    else if (r < rhoMin) { atomicAdd(&counts[0], 1ULL); r = rhoMin; }
-
-    // --- momentum, velocity
-    vec3 ru = rhoU[c];
-    ru.x -= dtV*sUx; ru.y -= dtV*sUy; ru.z -= dtV*sUz;
-    vec3 u; u.x = ru.x/r; u.y = ru.y/r; u.z = ru.z/r;
-
-    // --- total energy, internal energy + counted floor (interior rhoE is NOT
-    //     rebuilt from the floored e - legacy behaviour)
-    scalar rE = rhoE[c] - dtV*sE;
-    scalar ei = rE/r - scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z);
-    if (!isfinite(ei)) { atomicAdd(&counts[3], 1ULL); ei = eMin; }
-    else if (ei < eMin) { atomicAdd(&counts[2], 1ULL); ei = eMin; }
-
-    const scalar psiOld = psi[c];
-
-    // --- immersed-boundary bullet (prescribed translation)
-    if (BULLET)
-    {
-        const vec3 x = bl.C[c];
-        const scalar s = x.z - bl.zNose;
-        bool inside = false;
-        if (s >= scalar(0) && s <= bl.length)
+        // --- gather the flux divergence (deterministic order)
+        scalar sR = 0, sE = 0;
+        scalar sUx = 0, sUy = 0, sUz = 0;
+        for (label f = ownStart[c]; f < ownStart[c+1]; ++f)
         {
-            scalar fb = s/bl.length*scalar(bl.nBins - 1);
-            int i0 = (int)fb;
-            if (i0 < 0) i0 = 0;
-            if (i0 > bl.nBins - 2) i0 = bl.nBins - 2;
-            const scalar frac = fb - scalar(i0);
-            const scalar Rs = bl.radii[i0]*(scalar(1) - frac) + bl.radii[i0 + 1]*frac;
-            inside = (x.x*x.x + x.y*x.y <= Rs*Rs);
+            sR += phi[f]; sE += phiEp[f];
+            const vec3 q = phiUp[f]; sUx += q.x; sUy += q.y; sUz += q.z;
         }
-        if (inside)
+        for (label k = losortStart[c]; k < losortStart[c+1]; ++k)
         {
-            // rho already >= rhoMin
-            ei = (ei > bl.eSolid) ? ei : bl.eSolid;
-            u.x = scalar(0); u.y = scalar(0); u.z = bl.vBullet;
-            ru.x = scalar(0); ru.y = scalar(0); ru.z = r*bl.vBullet;
-            rE = r*(ei + scalar(0.5)*bl.vBullet*bl.vBullet);
-            bl.solidMask[c] = scalar(1);
+            const label f = losort[k];
+            sR -= phi[f]; sE -= phiEp[f];
+            const vec3 q = phiUp[f]; sUx -= q.x; sUy -= q.y; sUz -= q.z;
         }
-        else
+        for (label k = bStart[c]; k < bStart[c+1]; ++k)
         {
-            bl.solidMask[c] = scalar(0);
+            const label g = bFace[k];
+            sR += phiB[g]; sE += phiEpB[g];
+            const vec3 q = phiUpB[g]; sUx += q.x; sUy += q.y; sUz += q.z;
         }
-    }
 
-    // --- thermo (RapidCFD hConst + perfectGas + sensibleInternalEnergy: es = Cv*T)
-    const scalar Tc = ei/Cv;
-    const scalar psiNew = scalar(1)/(R*Tc);
+        const scalar Vc = V[c];
+        const scalar dtV = dt/Vc;
+        const scalar rho0 = rho[c];
+        const vec3 ru0 = rhoU[c];
+        const scalar rE0 = rhoE[c];
 
-    rho[c] = r; rhoU[c] = ru; rhoE[c] = rE; U[c] = u; e[c] = ei;
-    T[c] = Tc; psi[c] = psiNew;
-    {
-        const scalar rPsi = scalar(1.0)/psiNew;
-        cOut[c] = sqrt(gamma*rPsi);      // legacy order: sqrt(Cp/Cv * (1/psi))
-    }
-    p[c] = P_FROM_NEW_PSI ? r/psiNew : r/psiOld;
+        // --- density + counted floor (legacy: solve, then max(rho, rhoMin))
+        scalar r = rho0 - dtV*sR;
+        if (!isfinite(r)) { atomicAdd(&counts[1], 1ULL); r = rhoMin; }
+        else if (r < rhoMin)
+        {
+            atomicAdd(&counts[0], 1ULL);
+            if (BUDGET) bq[1] = (rhoMin - r)*Vc;
+            r = rhoMin;
+        }
+
+        // --- momentum, velocity
+        vec3 ru = ru0;
+        ru.x -= dtV*sUx; ru.y -= dtV*sUy; ru.z -= dtV*sUz;
+        vec3 u; u.x = ru.x/r; u.y = ru.y/r; u.z = ru.z/r;
+
+        // --- total energy, internal energy + counted floor (interior rhoE is NOT
+        //     rebuilt from the floored e - legacy behaviour)
+        scalar rE = rE0 - dtV*sE;
+        scalar ei = rE/r - scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z);
+        if (!isfinite(ei)) { atomicAdd(&counts[3], 1ULL); ei = eMin; }
+        else if (ei < eMin) { atomicAdd(&counts[2], 1ULL); ei = eMin; }
+
+        const scalar psiOld = psi[c];
+
+        // --- immersed-boundary bullet (prescribed translation)
+        if (BULLET)
+        {
+            const vec3 x = bl.C[c];
+            const scalar s = x.z - bl.zNose;
+            bool inside = false;
+            if (s >= scalar(0) && s <= bl.length)
+            {
+                scalar fb = s/bl.length*scalar(bl.nBins - 1);
+                int i0 = (int)fb;
+                if (i0 < 0) i0 = 0;
+                if (i0 > bl.nBins - 2) i0 = bl.nBins - 2;
+                const scalar frac = fb - scalar(i0);
+                const scalar Rs = bl.radii[i0]*(scalar(1) - frac) + bl.radii[i0 + 1]*frac;
+                inside = (x.x*x.x + x.y*x.y <= Rs*Rs);
+            }
+            if (inside)
+            {
+                if (BUDGET)
+                {
+                    bq[5] = -ru.x*Vc; bq[6] = -ru.y*Vc; bq[7] = -ru.z*Vc; bq[9] = -rE*Vc;
+                }
+                // rho already >= rhoMin
+                ei = (ei > bl.eSolid) ? ei : bl.eSolid;
+                u.x = scalar(0); u.y = scalar(0); u.z = bl.vBullet;
+                ru.x = scalar(0); ru.y = scalar(0); ru.z = r*bl.vBullet;
+                rE = r*(ei + scalar(0.5)*bl.vBullet*bl.vBullet);
+                bl.solidMask[c] = scalar(1);
+                if (BUDGET)
+                {
+                    bq[5] += ru.x*Vc; bq[6] += ru.y*Vc; bq[7] += ru.z*Vc; bq[9] += rE*Vc;
+                }
+            }
+            else
+            {
+                bl.solidMask[c] = scalar(0);
+            }
+        }
+
+        // --- thermo (RapidCFD hConst + perfectGas + sensibleInternalEnergy: es = Cv*T)
+        const scalar Tc = ei/Cv;
+        const scalar psiNew = scalar(1)/(R*Tc);
+
+        rho[c] = r; rhoU[c] = ru; rhoE[c] = rE; U[c] = u; e[c] = ei;
+        T[c] = Tc; psi[c] = psiNew;
+        {
+            const scalar rPsi = scalar(1.0)/psiNew;
+            cOut[c] = sqrt(gamma*rPsi);      // legacy order: sqrt(Cp/Cv * (1/psi))
+        }
+        p[c] = P_FROM_NEW_PSI ? r/psiNew : r/psiOld;
+
+        if (BUDGET)
+        {
+            bq[0] = (r - rho0)*Vc;
+            bq[2] = (ru.x - ru0.x)*Vc; bq[3] = (ru.y - ru0.y)*Vc; bq[4] = (ru.z - ru0.z)*Vc;
+            bq[8] = (rE - rE0)*Vc;
+            bq[10] = r*Vc; bq[11] = rE*Vc;
+            bq[12] = sqrt(ru.x*ru.x + ru.y*ru.y + ru.z*ru.z)*Vc;
+        }
+
+    }   // c < nCells
+    if (BUDGET) budgetBlockStore<256, NBQ>(bq, budgetPart);
 }
 
 // ---------------------------------------------------------------------------
@@ -776,10 +813,11 @@ public:
         volScalarField& psi, volScalarField& p,
         const scalar rhoMin, const scalar eMin,
         unsigned long long* counts,
-        const bool bulletOn, const bool pFromNewPsi, const bulletArgs& bl
+        const bool bulletOn, const bool pFromNewPsi, const bulletArgs& bl,
+        double* budgetPart = nullptr
     )
     {
-        const int bs = 256;
+        const int bs = 256;      // budgetBlockStore<256> assumes this
         const int gs = (nCells_ + bs - 1)/bs;
         #define FU_ARGS \
             nCells_, \
@@ -797,11 +835,21 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl
-        if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true ><<<gs, bs>>>(FU_ARGS);
-        else if (bulletOn)            fusedUpdateKernel<true,  false><<<gs, bs>>>(FU_ARGS);
-        else if (pFromNewPsi)         fusedUpdateKernel<false, true ><<<gs, bs>>>(FU_ARGS);
-        else                          fusedUpdateKernel<false, false><<<gs, bs>>>(FU_ARGS);
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart
+        if (budgetPart)
+        {
+            if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  true><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn)            fusedUpdateKernel<true,  false, true><<<gs, bs>>>(FU_ARGS);
+            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  true><<<gs, bs>>>(FU_ARGS);
+            else                          fusedUpdateKernel<false, false, true><<<gs, bs>>>(FU_ARGS);
+        }
+        else
+        {
+            if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  false><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn)            fusedUpdateKernel<true,  false, false><<<gs, bs>>>(FU_ARGS);
+            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  false><<<gs, bs>>>(FU_ARGS);
+            else                          fusedUpdateKernel<false, false, false><<<gs, bs>>>(FU_ARGS);
+        }
         #undef FU_ARGS
     }
 

@@ -42,7 +42,9 @@ Description
 #include "fusedPostSolve.H"
 #include "movingBullet.H"
 #include "floorGuard.H"
+#include "budget.H"
 #include "fusedStep.H"
+#include "fastProbes.H"
 extern "C" void rcperfPoolStats(unsigned long long*, unsigned long long*, unsigned long long*);
 #include <nvtx3/nvToolsExt.h>
 static bool nvOpen_ = false;
@@ -121,6 +123,12 @@ int main(int argc, char *argv[])
         ));
         Info<< "fusedUpdate on: courant " << (courantCellSum ? "cellSum" : "faceDelta") << endl;
     }
+    autoPtr<Foam::conservationBudget> budgetPtr;
+    if (useFused)
+    {
+        budgetPtr.reset(new Foam::conservationBudget(mesh.nCells(), fsPtr().nBF_, runTime));
+    }
+    Foam::fastProbes fProbes(mesh, runTime);
     volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
     volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
 
@@ -170,6 +178,8 @@ int main(int argc, char *argv[])
             U.internalField(); e.internalField(); Tw.internalField();
             psiw.internalField(); p.internalField();
 
+            const bool doBudget =
+                budgetPtr.valid() && budgetPtr().due(runTime.timeIndex());
             NVMARK("S4_update");
             Foam::bulletArgs bl;
             bl.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
@@ -185,8 +195,13 @@ int main(int argc, char *argv[])
                 mesh, phi, phiUpF, phiEpF, runTime.deltaTValue(),
                 rho, rhoU, rhoE, U, e, Tw, psiw, p,
                 rhoMin.value(), eMin.value(), fGuard.deviceCounts(),
-                bulletActive, (bulletActive || pFromUpdatedPsi), bl
+                bulletActive, (bulletActive || pFromUpdatedPsi), bl,
+                doBudget ? budgetPtr().updatePartials() : nullptr
             );
+            if (doBudget)
+            {
+                budgetPtr().reduce(fs.nBF_, fs.phiB_, fs.phiUpB_, fs.phiEpB_, runTime.deltaTValue());
+            }
 
             NVMARK("S5_boundaryValues");
             fs.boundaryValues(mesh, rho, rhoU, rhoE, U, e, Tw, psiw, p);
@@ -463,10 +478,26 @@ int main(int argc, char *argv[])
 
         }   // end legacy (non-fused) step
 
+        fProbes.sample(runTime.value());
         fGuard.endStep();
         Info<< "    "; fGuard.report(Info); Info<< endl;
+        if (budgetPtr.valid() && doBudgetCheck(budgetPtr()))
+        {
+            Info<< "    "; budgetPtr().report(Info); Info<< endl;
+            if (!budgetPtr().ok())
+            {
+                fProbes.flush();
+                budgetPtr().summary(Info);
+                FatalErrorIn(args.executable())
+                    << "conservation budget residual above budgetTolerance "
+                    << budgetPtr().tolerance_ << " at t = " << runTime.timeName()
+                    << ": the update created or destroyed mass, momentum or energy"
+                    << exit(FatalError);
+            }
+        }
         if (fGuard.nonFinite() && nonFinitePolicy == "fail")
         {
+            fProbes.flush();
             FatalErrorIn(args.executable())
                 << "non-finite rho or e in " << scalar(fGuard.nonFinite())
                 << " cells at t = " << runTime.timeName()
@@ -476,6 +507,7 @@ int main(int argc, char *argv[])
         }
         if (scalar(fGuard.floorHits()) > floorFailFraction*mesh.nCells())
         {
+            fProbes.flush();
             FatalErrorIn(args.executable())
                 << scalar(fGuard.floorHits()) << " floor hits in one step at t = "
                 << runTime.timeName() << " exceed floorFailFraction "
@@ -488,6 +520,8 @@ int main(int argc, char *argv[])
     }
     if (nvOpen_) nvtxRangePop();
     fGuard.summary(Info, mesh.nCells());
+    if (budgetPtr.valid()) budgetPtr().summary(Info);
+    fProbes.flush();
     {
         unsigned long long h = 0, m = 0, b = 0;
         rcperfPoolStats(&h, &m, &b);
