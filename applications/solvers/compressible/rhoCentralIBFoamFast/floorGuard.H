@@ -71,6 +71,8 @@ public:
 
     ~floorGuard() { if (dCounts_) cudaFree(dCounts_); }
 
+    unsigned long long* deviceCounts() { return dCounts_; }
+
     void beginStep() { cudaMemset(dCounts_, 0, 8*sizeof(unsigned long long)); }
 
     //- Clamp a volScalarField (internal + all patches); slot 0 = rho, 1 = e

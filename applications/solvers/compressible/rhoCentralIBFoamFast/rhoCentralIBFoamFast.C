@@ -42,6 +42,7 @@ Description
 #include "fusedPostSolve.H"
 #include "movingBullet.H"
 #include "floorGuard.H"
+#include "fusedStep.H"
 extern "C" void rcperfPoolStats(unsigned long long*, unsigned long long*, unsigned long long*);
 #include <nvtx3/nvToolsExt.h>
 static bool nvOpen_ = false;
@@ -85,11 +86,119 @@ int main(int argc, char *argv[])
         << ", inviscid " << inviscid << endl;
     Foam::floorGuard fGuard;
 
+    // --- stage 2: fused inviscid step (fusedStep.H). Default on for inviscid runs.
+    const Switch useFused
+    (
+        runTime.controlDict().lookupOrDefault<Switch>("fusedUpdate", inviscid)
+    );
+    if (useFused && !inviscid)
+    {
+        FatalErrorIn(args.executable())
+            << "fusedUpdate requires an inviscid run (mu = 0)" << exit(FatalError);
+    }
+    const bool courantCellSum =
+        (runTime.controlDict().lookupOrDefault<word>("courantType", "faceDelta") == "cellSum");
+    autoPtr<Foam::fusedStep> fsPtr;
+    autoPtr<surfaceScalarField> amaxSfP, phiEpP;
+    autoPtr<surfaceVectorField> phiUpP;
+    if (useFused)
+    {
+        fsPtr.reset(new Foam::fusedStep(mesh, thermo));
+        amaxSfP.reset(new surfaceScalarField
+        (
+            IOobject("amaxSf", runTime.timeName(), mesh), mesh,
+            dimensionedScalar("amaxSf", dimVolume/dimTime, 0.0)
+        ));
+        phiEpP.reset(new surfaceScalarField
+        (
+            IOobject("phiEp", runTime.timeName(), mesh), mesh,
+            dimensionedScalar("phiEp", dimEnergy/dimTime, 0.0)
+        ));
+        phiUpP.reset(new surfaceVectorField
+        (
+            IOobject("phiUp", runTime.timeName(), mesh), mesh,
+            dimensionedVector("phiUp", dimDensity*dimVelocity*dimVolume/dimTime, vector::zero)
+        ));
+        Info<< "fusedUpdate on: courant " << (courantCellSum ? "cellSum" : "faceDelta") << endl;
+    }
+    volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
+    volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
+
     Info<< "\nStarting time loop\n" << endl;
 
     while (runTime.run())
     {
         fGuard.beginStep();
+
+        if (useFused)
+        {
+            Foam::fusedStep& fs = fsPtr();
+            surfaceScalarField& amaxSfF = amaxSfP();
+            surfaceScalarField& phiEpF = phiEpP();
+            surfaceVectorField& phiUpF = phiUpP();
+
+            NVMARK("S1_flux");
+            launchFusedFluxKernelInviscidInlineC
+            (
+                rho, rhoU, e, psi, fs.gamma_, mesh,
+                phi, phiUpF, phiEpF, amaxSfF, isTadmor
+            );
+            NVMARK("S2_boundaryFlux");
+            fs.boundaryFluxes(mesh, rho, rhoU, U, p, e, phi);
+
+            NVMARK("S3_courant");
+            scalar meanRate = 0;
+            const scalar maxRate = fs.courantRate(mesh, amaxSfF, courantCellSum, meanRate);
+            scalar CoNum = maxRate*runTime.deltaTValue();
+            scalar meanCoNum = meanRate*runTime.deltaTValue();
+            Info<< "Mean and max Courant Numbers = " << meanCoNum << " " << CoNum << endl;
+            #include "readTimeControls.H"
+            #include "setDeltaT.H"
+
+            runTime++;
+            Info<< "Time = " << runTime.timeName() << nl << endl;
+
+            // OLD-TIME STORAGE BEFORE THE KERNEL WRITES (Fable round 3): the kernel writes
+            // through getField(), which never calls storeOldTimes(); the first call would
+            // otherwise come from correctBoundaryConditions() AFTER the update and store the
+            // NEW values as old - silently removing the time derivative of the
+            // waveTransmissive (advective) outlet. Touch the non-const accessors first, as the
+            // legacy solve()/assignments did.
+            rho.internalField(); rhoU.internalField(); rhoE.internalField();
+            U.internalField(); e.internalField(); Tw.internalField();
+            psiw.internalField(); p.internalField();
+
+            NVMARK("S4_update");
+            Foam::bulletArgs bl;
+            bl.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
+            bl.solidMask = solidMask.getField().data();
+            bl.zNose = bulletZ0 + bulletV*runTime.value();
+            bl.length = bulletLength;
+            bl.vBullet = bulletV;
+            bl.eSolid = bulletESolid;
+            bl.radii = bulletRadiiPtr;
+            bl.nBins = bulletNBins;
+            fs.update
+            (
+                mesh, phi, phiUpF, phiEpF, runTime.deltaTValue(),
+                rho, rhoU, rhoE, U, e, Tw, psiw, p,
+                rhoMin.value(), eMin.value(), fGuard.deviceCounts(),
+                bulletActive, (bulletActive || pFromUpdatedPsi), bl
+            );
+
+            NVMARK("S5_boundaryValues");
+            fs.boundaryValues(mesh, rho, rhoU, rhoE, U, e, Tw, psiw, p);
+
+            if (bulletActive && runTime.outputTime())
+            {
+                Info<< "    bullet: nose z=" << bl.zNose << " tail z=" << (bl.zNose + bulletLength)
+                    << "  solid cells=" << gSum(solidMask.internalField()) << endl;
+            }
+            NVMARK("S6_write_info");
+            runTime.write();
+        }
+        else
+        {
         NVMARK("A_rPsi_c_temporaries");
         // --- Compute speed of sound (cell field, needed by fused kernel)
         volScalarField rPsi("rPsi", 1.0/psi);
@@ -349,6 +458,8 @@ int main(int argc, char *argv[])
 
         NVMARK("N_write_info");
         runTime.write();
+
+        }   // end legacy (non-fused) step
 
         fGuard.endStep();
         Info<< "    "; fGuard.report(Info); Info<< endl;

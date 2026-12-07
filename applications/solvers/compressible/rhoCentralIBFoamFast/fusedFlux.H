@@ -57,7 +57,8 @@ __global__ void fusedKTFluxKernel
     vec3*   __restrict__ UNegOut,           // U_neg per face
     // Config
     label nFaces,
-    int isTadmor
+    int isTadmor,
+    scalar gammaInline = scalar(-1)      // > 0: c = sqrt(gamma/psi) inline, cCell unused
 )
 {
     const label face = blockIdx.x * blockDim.x + threadIdx.x;
@@ -75,8 +76,9 @@ __global__ void fusedKTFluxKernel
     const scalar e_n     = eCell[n];
     const scalar psi_p   = psiCell[o];
     const scalar psi_n   = psiCell[n];
-    const scalar c_o     = cCell[o];
-    const scalar c_n_val = cCell[n];
+    // legacy: c = sqrt((Cp/Cv)*rPsi) from a cell field; inline: same expression from psi
+    const scalar c_o     = (gammaInline > scalar(0)) ? sqrt(gammaInline*(scalar(1.0)/psi_p)) : cCell[o];
+    const scalar c_n_val = (gammaInline > scalar(0)) ? sqrt(gammaInline*(scalar(1.0)/psi_n)) : cCell[n];
 
     // --- Step 2: Derived quantities (all in registers) ---
     const scalar rPsi_p = scalar(1.0) / psi_p;
@@ -277,6 +279,47 @@ inline void launchFusedFluxKernelInviscid
         amaxSf.getField().data(),
         nullptr, nullptr, nullptr, nullptr,   // viscous-only outputs: unused
         nIF, isTadmor ? 1 : 0
+    );
+}
+
+// Inviscid launcher with the sound speed computed inline from psi (stage 2)
+inline void launchFusedFluxKernelInviscidInlineC
+(
+    const volScalarField& rho,
+    const volVectorField& rhoU,
+    const volScalarField& e,
+    const volScalarField& psi,
+    const scalar gamma,
+    const fvMesh& mesh,
+    surfaceScalarField& phi,
+    surfaceVectorField& phiUp,
+    surfaceScalarField& phiEp,
+    surfaceScalarField& amaxSf,
+    bool isTadmor
+)
+{
+    const label nIF = mesh.nInternalFaces();
+    if (nIF == 0) return;
+    const int blockSize = 256;
+    const int gridSize = (nIF + blockSize - 1) / blockSize;
+    fusedKTFluxKernel<false><<<gridSize, blockSize>>>
+    (
+        rho.getField().data(),
+        reinterpret_cast<const vec3*>(rhoU.getField().data()),
+        e.getField().data(),
+        psi.getField().data(),
+        nullptr,
+        mesh.owner().data(),
+        mesh.neighbour().data(),
+        reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
+        mesh.magSf().getField().data(),
+        phi.getField().data(),
+        reinterpret_cast<vec3*>(phiUp.getField().data()),
+        phiEp.getField().data(),
+        amaxSf.getField().data(),
+        nullptr, nullptr, nullptr, nullptr,
+        nIF, isTadmor ? 1 : 0,
+        gamma
     );
 }
 
