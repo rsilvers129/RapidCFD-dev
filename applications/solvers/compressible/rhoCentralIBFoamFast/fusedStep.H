@@ -34,6 +34,7 @@
 #define fusedStep_H
 
 #include <vector>
+#include "wallPolyPatch.H"
 #include <cstring>
 
 namespace Foam
@@ -472,7 +473,12 @@ __global__ void boundaryFluxKernel
     vec3*   __restrict__ phiUpCat,
     scalar* __restrict__ phiEpCat,
     const label* __restrict__ faceCells,
-    const unsigned char* __restrict__ solid   // impermeable bullet: faces of solid cells carry nothing
+    const unsigned char* __restrict__ solid,  // impermeable bullet: faces of solid cells carry nothing
+    scalar* __restrict__ amaxSfBCat,          // courantWalls: rhoCentralFoam boundary amaxSf per face (nullptr: off)
+    const scalar gammaB, const scalar bCovB, const int isTadmor,
+    const int wallRiemann,                    // 1 on static wall patches with wallRiemann on
+    const scalar* __restrict__ rhoCell, const vec3* __restrict__ rhoUCell,
+    const scalar* __restrict__ pCell, const scalar* __restrict__ cCell
 )
 {
     const label i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -482,6 +488,7 @@ __global__ void boundaryFluxKernel
         phiPatch[i] = 0; phiCat[i] = 0;
         vec3 z; z.x = 0; z.y = 0; z.z = 0;
         phiUpCat[i] = z; phiEpCat[i] = 0;
+        if (amaxSfBCat) amaxSfBCat[i] = 0;
         return;
     }
     const vec3 U = UB[i];
@@ -491,7 +498,42 @@ __global__ void boundaryFluxKernel
     phiPatch[i] = phiv;
     phiCat[i] = phiv;
     const vec3 ru = rhoUB[i];
-    const scalar pb = pB[i];
+    scalar pb = pB[i];
+    if (amaxSfBCat)
+    {
+        // rhoCentralFoam's amaxSf on a boundary face (both sides = the boundary state): a slip wall gives 0.5 c|S|
+        const scalar rb = rhoB[i];
+        const scalar mSf = sqrt(sf.x*sf.x + sf.y*sf.y + sf.z*sf.z);
+        const scalar cb = sqrt(gammaB*pb/(rb*(scalar(1) - bCovB*rb)));
+        const scalar cSf = cb*mSf;
+        const scalar ap = fmax(Un + cSf, scalar(0)), am = fmin(Un - cSf, scalar(0));
+        scalar a_pos, aSf;
+        if (isTadmor) { a_pos = scalar(0.5); aSf = scalar(-0.5)*fmax(ap, -am); }
+        else { const scalar den = ap - am; a_pos = (den > scalar(1e-30)) ? ap/den : scalar(0.5); aSf = am*a_pos; }
+        amaxSfBCat[i] = fmax(fabs(a_pos*Un - aSf), fabs((scalar(1) - a_pos)*Un + aSf));
+    }
+    if (wallRiemann)
+    {
+        // static wall: exact wall pressure of the mirrored-state Riemann problem (u_w = 0) from the fluid cell,
+        // as the bullet's moving-wall faces (shock relation for m > 0, isentropic fan for m < 0), in v' = v - b
+        const label F = faceCells[i];
+        const scalar rF = rhoCell[F];
+        const vec3 rUF = rhoUCell[F];
+        const scalar mSf = sqrt(sf.x*sf.x + sf.y*sf.y + sf.z*sf.z);
+        const scalar un = (rUF.x*sf.x + rUF.y*sf.y + rUF.z*sf.z)/(rF*mSf);    // into the wall (outward normal)
+        const scalar pF = pCell[F];
+        const scalar m = un/(cCell[F]*(scalar(1) - bCovB*rF));
+        if (m >= scalar(0))
+        {
+            const scalar a = scalar(0.25)*(gammaB + scalar(1));
+            pb = pF*(scalar(1) + gammaB*a*m*m + gammaB*m*sqrt(scalar(1) + a*a*m*m));
+        }
+        else
+        {
+            const scalar b = scalar(1) + scalar(0.5)*(gammaB - scalar(1))*m;
+            pb = (b > scalar(0)) ? pF*pow(b, scalar(2)*gammaB/(gammaB - scalar(1))) : scalar(0);
+        }
+    }
     vec3 fu;
     fu.x = ru.x*Un + pb*sf.x;
     fu.y = ru.y*Un + pb*sf.y;
@@ -546,7 +588,10 @@ __global__ void courantCellSumKernel
     const scalar* __restrict__ halfInvV,
     unsigned long long* __restrict__ maxRate,
     double* __restrict__ sums,         // [0] sum(0.5*sum amaxSf) [1] unused (sum V precomputed)
-    const unsigned char* __restrict__ solid   // impermeable bullet: solid cells are not advanced
+    const unsigned char* __restrict__ solid,  // impermeable bullet: solid cells are not advanced
+    const label* __restrict__ bStart,         // courantWalls: cell -> boundary faces (CSR), and their amaxSf
+    const label* __restrict__ bFace,
+    const scalar* __restrict__ amaxSfB        // nullptr: internal faces only (the default, as before)
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -556,6 +601,10 @@ __global__ void courantCellSumKernel
         double s = 0;
         for (label f = ownStart[c]; f < ownStart[c+1]; ++f) s += amaxSf[f];
         for (label k = losortStart[c]; k < losortStart[c+1]; ++k) s += amaxSf[losort[k]];
+        if (amaxSfB)
+        {
+            for (label k = bStart[c]; k < bStart[c+1]; ++k) s += amaxSfB[bFace[k]];
+        }
         a = 0.5*s;
         r = s*halfInvV[c];
     }
@@ -1252,6 +1301,10 @@ public:
     double* dSums_;                    // device, 2
     scalar Cv_, R_, gamma_;
     scalar bCov_;                      // Noble-Abel covolume [m3/kg] (controlDict covolume; 0 = perfect gas)
+    bool courantWalls_;                // controlDict courantWalls: count boundary faces in the cellSum Courant
+    bool wallRiemann_;                 // controlDict wallRiemann: exact (dissipative) pressure on static walls
+    bool isTadmor_;                    // flux scheme of the last flux() call
+    scalar* amaxSfB_;                  // device, nBF: boundary amaxSf (courantWalls)
     scalar* c_;                        // device, nCells: sound speed (written by the update)
     scalar* dcOverMagSf_;              // device, nIF
     scalar* halfInvV_;                 // device, nCells
@@ -1274,6 +1327,9 @@ public:
         phiB_(nullptr), phiUpB_(nullptr), phiEpB_(nullptr),
         dMax_(nullptr), dSums_(nullptr),
         Cv_(0), R_(0), gamma_(0), bCov_(0),
+        courantWalls_(mesh.time().controlDict().lookupOrDefault<Switch>("courantWalls", false)),
+        wallRiemann_(mesh.time().controlDict().lookupOrDefault<Switch>("wallRiemann", false)),
+        isTadmor_(false), amaxSfB_(nullptr),
         c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
         sumMagSfInt_(0), sumV_(0),
         arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float"),
@@ -1319,6 +1375,16 @@ public:
         cudaMalloc((void**)&phiEpB_, (nBF_ > 0 ? nBF_ : 1)*sizeof(scalar));
         cudaMalloc((void**)&dMax_, sizeof(unsigned long long));
         cudaMalloc((void**)&dSums_, 2*sizeof(double));
+        if (courantWalls_)
+        {
+            cudaMalloc((void**)&amaxSfB_, (nBF_ > 0 ? nBF_ : 1)*sizeof(scalar));
+            cudaMemset(amaxSfB_, 0, (nBF_ > 0 ? nBF_ : 1)*sizeof(scalar));
+        }
+        if (courantWalls_ || wallRiemann_)
+        {
+            Info<< "fusedStep: courantWalls " << courantWalls_ << " (boundary faces in the cellSum Courant), wallRiemann "
+                << wallRiemann_ << " (exact wall pressure on static wall patches)" << endl;
+        }
 
         // --- thermo constants, read from RapidCFD's own fields (constant for hConst/perfectGas)
         scalar cp = 0, cv = 0;
@@ -1524,7 +1590,11 @@ public:
                 reinterpret_cast<const vec3*>(mesh.Sf().boundaryField()[pi].data()),
                 phi.boundaryField()[pi].data(),
                 phiB_ + off, phiUpB_ + off, phiEpB_ + off,
-                mesh.boundary()[pi].faceCells().data(), solidFlags()
+                mesh.boundary()[pi].faceCells().data(), solidFlags(),
+                courantWalls_ ? amaxSfB_ + off : nullptr, gamma_, bCov_, isTadmor_ ? 1 : 0,
+                (wallRiemann_ && isA<wallPolyPatch>(mesh.boundaryMesh()[pi])) ? 1 : 0,
+                rho.getField().data(), reinterpret_cast<const vec3*>(rhoU.getField().data()),
+                p.getField().data(), c_
             );
         }
     }
@@ -1546,6 +1616,7 @@ public:
             cudaMemset(dSums_, 0, 2*sizeof(double));
         }
         const int bs = 256;
+        isTadmor_ = isTadmor;
         cudaMemset(wallRates_, 0, 4*sizeof(double));
         if (arithF32_)
         {
@@ -1638,7 +1709,8 @@ public:
                 mesh.lduAddr().losortStartAddr().data(),
                 amaxSf.getField().data(),
                 halfInvV_,
-                dMax_, dSums_, solidFlags()
+                dMax_, dSums_, solidFlags(),
+                bStart_, bFace_, courantWalls_ ? amaxSfB_ : nullptr
             );
         }
         else
