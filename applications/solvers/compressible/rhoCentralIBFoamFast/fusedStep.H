@@ -797,7 +797,9 @@ __global__ void donorScaleKernel
 
 __global__ void initSolidKernel
 (
-    const label nCells, const bulletArgs bl, unsigned char* __restrict__ solid
+    const label nCells, const bulletArgs bl, unsigned char* __restrict__ solid,
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    const scalar* __restrict__ V, const primArgs pa, double* __restrict__ removed
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -805,6 +807,17 @@ __global__ void initSolidKernel
     const bool in = bulletInside(bl.C[c], bl);
     solid[c] = in ? 1 : 0;
     bl.solidMask[c] = in ? scalar(1) : scalar(0);
+    if (in)
+    {
+        // the bullet holds no gas: a fresh start removes the gas the IC put where the bullet sits,
+        // and a restart (which rebuilds rho = psi p from the written p = 1e5 of empty cells) gets
+        // the same empty cells back - restarts reproduce the uninterrupted run
+        atomicAdd(&removed[0], rho[c]*V[c]);
+        atomicAdd(&removed[1], rhoE[c]*V[c]);
+        vec3 z; z.x = 0; z.y = 0; z.z = 0;
+        rho[c] = 0; rhoU[c] = z; rhoE[c] = 0;
+        writePrimitives(c, 0, z, 0, V[c], pa, false);
+    }
 }
 
 template<bool BULLET, bool P_FROM_NEW_PSI, bool BUDGET, bool IMPERM>
@@ -1251,8 +1264,14 @@ public:
         }
     }
 
-    //- switch on the impermeable bullet and mark the cells inside it at the start time
-    void initImpermeable(const bulletArgs& bl, const scalar vBullet)
+    //- switch on the impermeable bullet, mark the cells inside it at the start time and empty them
+    void initImpermeable
+    (
+        const fvMesh& mesh, const bulletArgs& bl, const scalar vBullet,
+        volScalarField& rho, volVectorField& rhoU, volScalarField& rhoE,
+        volVectorField& U, volScalarField& e, volScalarField& T, volScalarField& psi,
+        volScalarField& p, const scalar eMin, double& removedMass, double& removedEnergy
+    )
     {
         imperm_ = true;
         uWall_.x = 0; uWall_.y = 0; uWall_.z = vBullet;
@@ -1276,8 +1295,28 @@ public:
             cudaMemset(ta_.scrA, 0, nCells_*sizeof(double));
             cudaMemset(ta_.scrB, 0, nCells_*sizeof(double));
         }
+        primArgs pa;
+        pa.U = reinterpret_cast<vec3*>(U.getField().data());
+        pa.e = e.getField().data(); pa.T = T.getField().data(); pa.psi = psi.getField().data();
+        pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
+        pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
+        pa.vBullet = vBullet; pa.eSolid = bl.eSolid; pa.rare = nullptr; pa.counts = nullptr;
+        double* dRem = nullptr;
+        cudaMalloc((void**)&dRem, 2*sizeof(double));
+        cudaMemset(dRem, 0, 2*sizeof(double));
         const int bs = 256;
-        initSolidKernel<<<(nCells_ + bs - 1)/bs, bs>>>(nCells_, bl, solid_);
+        initSolidKernel<<<(nCells_ + bs - 1)/bs, bs>>>
+        (
+            nCells_, bl, solid_, rho.getField().data(),
+            reinterpret_cast<vec3*>(rhoU.getField().data()), rhoE.getField().data(),
+            mesh.V().getField().data(), pa, dRem
+        );
+        double h[2] = {0, 0};
+        cudaMemcpy(h, dRem, sizeof(h), cudaMemcpyDeviceToHost);
+        cudaFree(dRem);
+        removedMass = h[0]; removedEnergy = h[1];
+        // boundary values of the emptied cells (wall BCs read p, T of the patch-internal cells)
+        boundaryValues(mesh, rho, rhoU, rhoE, U, e, T, psi, p);
     }
 
     const unsigned char* solidFlags() const { return imperm_ ? solid_ : nullptr; }

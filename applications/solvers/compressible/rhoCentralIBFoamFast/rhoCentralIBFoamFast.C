@@ -123,6 +123,8 @@ int main(int argc, char *argv[])
         ));
         Info<< "fusedUpdate on: courant " << (courantCellSum ? "cellSum" : "faceDelta") << endl;
     }
+    volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
+    volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
     const Switch debugBoundary
     (
         runTime.controlDict().lookupOrDefault<Switch>("debugBoundary", false)
@@ -152,7 +154,13 @@ int main(int argc, char *argv[])
         bl0.zNose = bulletZ0 + bulletV*runTime.value();
         bl0.length = bulletLength; bl0.vBullet = bulletV; bl0.eSolid = bulletESolid;
         bl0.radii = bulletRadiiPtr; bl0.nBins = bulletNBins;
-        fsPtr().initImpermeable(bl0, bulletV);
+        double remM = 0, remE = 0;
+        fsPtr().initImpermeable
+        (
+            mesh, bl0, bulletV, rho, rhoU, rhoE, U, e, Tw, psiw, p, eMin.value(), remM, remE
+        );
+        Info<< "bulletMode impermeable: emptied the cells inside the bullet at t = " << runTime.timeName()
+            << " (removed " << remM << " kg, " << remE << " J of gas the fields put there)" << endl;
         // smallest cell along the bullet's path: the bullet may move at most half of it per step
         const scalar rPath = 1.2*max(bulletRadiiHost);
         std::vector<Foam::vec3> hC(mesh.nCells());
@@ -178,8 +186,6 @@ int main(int argc, char *argv[])
     {
         Info<< "bulletMode porous (legacy enforcement: u = v_bullet, e >= eSolid in the slug)" << endl;
     }
-    volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
-    volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
 
     Info<< "\nStarting time loop\n" << endl;
 
