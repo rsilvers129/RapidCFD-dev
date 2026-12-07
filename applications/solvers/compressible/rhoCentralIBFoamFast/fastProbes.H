@@ -42,7 +42,8 @@ struct fastProbeArgs
 __global__ void fastProbeGatherKernel
 (
     const int nP, const int rowLen, const label* __restrict__ cells,
-    const fastProbeArgs a, double* __restrict__ row
+    const fastProbeArgs a, double* __restrict__ row,
+    const unsigned char* __restrict__ solid      // impermeable bullet: NaN while a probe cell is covered
 )
 {
     const int t = blockIdx.x*blockDim.x + threadIdx.x;
@@ -56,7 +57,9 @@ __global__ void fastProbeGatherKernel
         {
             const int i = col/a.comps[k];
             const int j = col - i*a.comps[k];
-            row[a.off[k] + col] = a.f[k][cells[i]*a.comps[k] + j];
+            row[a.off[k] + col] = (solid && solid[cells[i]])
+                ? __longlong_as_double(0x7ff8000000000000ULL)      // quiet NaN: "inside the bullet"
+                : a.f[k][cells[i]*a.comps[k] + j];
             return;
         }
         col -= w;
@@ -79,6 +82,7 @@ class fastProbes
     int slot_;
     std::string dir_;
     bool headerDone_;
+    const unsigned char* solid_;       // device solid flags (impermeable bullet) or null
 
     const double* fieldPtr(const word& name, int& nc) const
     {
@@ -110,6 +114,7 @@ class fastProbes
                 os << "# Probe " << i << " (" << locs_[i].x() << " " << locs_[i].y()
                    << " " << locs_[i].z() << ")  cell " << cells_[i] << "\n";
             }
+            os << "# samples are NaN while the probe cell is inside the (impermeable) bullet\n";
             os << "#" << std::setw(15) << "Probe";
             for (size_t i = 0; i < locs_.size(); ++i) os << std::setw(16) << i;
             os << "\n#" << std::setw(15) << "Time" << "\n";
@@ -122,7 +127,7 @@ public:
     fastProbes(const fvMesh& mesh, const Time& runTime)
     :
         mesh_(mesh), active_(false), dCells_(nullptr), rowLen_(0), flushSteps_(4096),
-        dBuf_(nullptr), slot_(0), headerDone_(false)
+        dBuf_(nullptr), slot_(0), headerDone_(false), solid_(nullptr)
     {
         if (!runTime.controlDict().found("fastProbes")) return;
         const dictionary& d = runTime.controlDict().subDict("fastProbes");
@@ -197,6 +202,9 @@ public:
 
     bool active() const { return active_; }
 
+    //- samples taken while a probe cell is inside the impermeable bullet are written as NaN
+    void setSolid(const unsigned char* s) { solid_ = s; }
+
     //- sample the current fields at time t (call after the step's boundary values)
     void sample(const scalar t)
     {
@@ -215,7 +223,7 @@ public:
         const int n = rowLen_;
         fastProbeGatherKernel<<<(n + 127)/128, 128>>>
         (
-            int(locs_.size()), rowLen_, dCells_, a, dBuf_ + size_t(slot_)*rowLen_
+            int(locs_.size()), rowLen_, dCells_, a, dBuf_ + size_t(slot_)*rowLen_, solid_
         );
         times_.push_back(t);
         if (++slot_ == flushSteps_) flush();

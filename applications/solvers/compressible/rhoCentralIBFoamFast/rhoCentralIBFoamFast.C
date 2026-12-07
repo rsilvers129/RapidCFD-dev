@@ -153,7 +153,7 @@ int main(int argc, char *argv[])
         bl0.solidMask = solidMask.getField().data();
         bl0.zNose = bulletZ0 + bulletV*runTime.value();
         bl0.length = bulletLength; bl0.vBullet = bulletV; bl0.eSolid = bulletESolid;
-        bl0.radii = bulletRadiiPtr; bl0.nBins = bulletNBins;
+        bl0.radii = bulletRadiiPtr; bl0.nBins = bulletNBins; bl0.noSolid = nullptr;
         double remM = 0, remE = 0;
         fsPtr().initImpermeable
         (
@@ -162,7 +162,9 @@ int main(int argc, char *argv[])
         Info<< "bulletMode impermeable: emptied the cells inside the bullet at t = " << runTime.timeName()
             << " (removed " << remM << " kg, " << remE << " J of gas the fields put there)" << endl;
         // smallest cell along the bullet's path: the bullet may move at most half of it per step
-        const scalar rPath = 1.2*max(bulletRadiiHost);
+        // cells whose centre can be inside the bullet (Fable r5: a wider band lets one sliver at a
+        // baffle lip throttle the whole transit)
+        const scalar rPath = max(bulletRadiiHost);
         std::vector<Foam::vec3> hC(mesh.nCells());
         std::vector<scalar> hV(mesh.nCells());
         cudaMemcpy(hC.data(), cellC.getField().data(), mesh.nCells()*sizeof(Foam::vec3), cudaMemcpyDeviceToHost);
@@ -177,7 +179,15 @@ int main(int argc, char *argv[])
         }
         hPath = (hmin < GREAT) ? hmin : 0;
         zDomainMin = mesh.bounds().min().z();
-        Info<< "bulletMode impermeable: covered cells hold their content, fluid|solid faces are"
+        if (!budgetPtr.valid())
+        {
+            FatalErrorIn(args.executable())
+                << "bulletMode impermeable needs the conservation budget (its overflow/hold/donor"
+                << " counters live there)" << exit(FatalError);
+        }
+        fProbes.setSolid(fsPtr().solidFlags());
+        Info<< "bulletMode impermeable: a covered cell hands its content to its fluid neighbours, an"
+            << " uncovered cell is filled from its neighbours (donor fractions); fluid|solid faces are"
             << " moving walls (exact wall pressure); smallest cell on the path " << hPath
             << " m -> dt <= " << (hPath > 0 ? 0.5*hPath/Foam::mag(bulletV) : 0) << " s while the bullet"
             << " is in the domain" << endl;
@@ -259,6 +269,7 @@ int main(int argc, char *argv[])
             bl.eSolid = bulletESolid;
             bl.radii = bulletRadiiPtr;
             bl.nBins = bulletNBins;
+            bl.noSolid = fs.noSolidFlags();
             fs.update
             (
                 mesh, phi, phiUpF, phiEpF, runTime.deltaTValue(),
@@ -266,7 +277,8 @@ int main(int argc, char *argv[])
                 rhoMin.value(), eMin.value(), fGuard.deviceCounts(),
                 bulletActive, (bulletActive || pFromUpdatedPsi), bl,
                 denseBudget ? budgetPtr().updatePartials() : nullptr,
-                doBudget ? budgetPtr().rare() : nullptr
+                doBudget ? budgetPtr().rare() : nullptr,
+                denseBudget ? budgetPtr().sanity() : nullptr
             );
             if (doBudget)
             {
@@ -596,9 +608,10 @@ int main(int argc, char *argv[])
                 fProbes.flush();
                 budgetPtr().summary(Info);
                 FatalErrorIn(args.executable())
-                    << "conservation budget residual above budgetTolerance "
-                    << budgetPtr().tolerance_ << " at t = " << runTime.timeName()
-                    << ": the update created or destroyed mass, momentum or energy"
+                    << "conservation budget / sanity gate failed at t = " << runTime.timeName()
+                    << " (budgetTolerance " << budgetPtr().tolerance_ << ", maxTemperature "
+                    << budgetPtr().maxTemperature_ << " K, maxSpeed " << budgetPtr().maxSpeed_
+                    << " m/s; see the budget line above)"
                     << exit(FatalError);
             }
         }

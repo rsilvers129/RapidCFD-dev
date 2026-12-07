@@ -555,10 +555,15 @@ struct bulletArgs
     scalar zNose, length, vBullet, eSolid;
     const scalar* radii;
     int nBins;
+    const unsigned char* noSolid;   // impermeable bullet: cells on an open boundary are never solid
 };
 
-__device__ inline bool bulletInside(const vec3 x, const bulletArgs& bl)
+__device__ inline bool bulletInside(const vec3 x, const bulletArgs& bl, const label c)
 {
+    // a cell with a face on an OPEN (non-wall) patch is never solid: the bullet leaves the domain
+    // through that layer, so the outlet BC only ever sees real fluid (2026-12-07: an exiting
+    // bullet left invented states on outlet faces -> 0.4 kg of inflow, T > 1e5 K downrange)
+    if (bl.noSolid && bl.noSolid[c]) return false;
     const scalar s = x.z - bl.zNose;
     if (s < scalar(0) || s > bl.length) return false;
     scalar fb = s/bl.length*scalar(bl.nBins - 1);
@@ -591,6 +596,8 @@ struct primArgs
     vec3* U; scalar* e; scalar* T; scalar* psi; scalar* p; scalar* cOut; scalar* rhoE;
     scalar gamma, eMin, Cv, R, vBullet, eSolid;
     double* rare; unsigned long long* counts;
+    int eFloorSlot;            // rare[] slot for energy added by an e floor (5 in the update, 15 in transfers)
+    scalar rhoMin;
 };
 
 //- primitives from the conserved state of one cell (same formulas and order as the update tail);
@@ -622,7 +629,7 @@ __device__ inline void writePrimitives
         atomicAdd(&pa.counts[isfinite(ei) ? 2 : 3], 1ULL);
         ei = pa.eMin;
         const scalar rEf = r*(ei + ke);
-        if (pa.rare && isfinite(rE)) atomicAdd(&pa.rare[5], (rEf - rE)*Vc);
+        if (pa.rare && isfinite(rE)) atomicAdd(&pa.rare[pa.eFloorSlot], (rEf - rE)*Vc);
         rE = rEf;
         pa.rhoE[c] = rE;
     }
@@ -767,9 +774,23 @@ __global__ void uncoverGatherKernel
     {
         TA_FACES(k, if (!solid[nb] && ta.event[nb] != 2) { const double f = magSf[fc]/ta.scrA[k]*Vk/(V[nb] + ta.scrB[nb])*V[nb]; m += f*rho[nb]; const vec3 q = rhoU[nb]; mx += f*q.x; my += f*q.y; mz += f*q.z; en += f*rhoE[nb]; })
     }
-    const scalar r = m/Vk;
+    scalar r = m/Vk;
     vec3 ru; ru.x = mx/Vk; ru.y = my/Vk; ru.z = mz/Vk;
-    const scalar rE = en/Vk;
+    scalar rE = en/Vk;
+    if (!(r > scalar(0)))
+    {
+        // no donor and nothing held (Fable r5 #3): a fluid cell must not be empty - give it the
+        // floor state moving with the bullet and book what that adds (rare[16] mass, [15] energy)
+        r = pa.rhoMin;
+        ru.x = 0; ru.y = 0; ru.z = r*pa.vBullet;
+        rE = r*(pa.eSolid + scalar(0.5)*pa.vBullet*pa.vBullet);
+        if (pa.rare)
+        {
+            atomicAdd(&pa.rare[16], r*Vk);
+            atomicAdd(&pa.rare[15], rE*Vk);
+            atomicAdd(&pa.rare[17], ru.z*Vk);
+        }
+    }
     rho[k] = r; rhoU[k] = ru; rhoE[k] = rE;
     writePrimitives(k, r, ru, rE, Vk, pa, true);
 }
@@ -804,7 +825,7 @@ __global__ void initSolidKernel
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= nCells) return;
-    const bool in = bulletInside(bl.C[c], bl);
+    const bool in = bulletInside(bl.C[c], bl, c);
     solid[c] = in ? 1 : 0;
     bl.solidMask[c] = in ? scalar(1) : scalar(0);
     if (in)
@@ -856,7 +877,8 @@ __global__ void fusedUpdateKernel
     double* __restrict__ budgetPart,           // [gridDim.x][NBQ] (budget.H), BUDGET only
     double* __restrict__ rare,                 // [NRARE] every step: floor mass, bullet dP, dE
     unsigned char* __restrict__ solid,         // IMPERM: in t^n, out t^{n+1}
-    const transferArgs ta                      // IMPERM: cover/uncover lists
+    const transferArgs ta,                     // IMPERM: cover/uncover lists
+    unsigned long long* __restrict__ sanity    // BUDGET: [0] max T, [1] max |U| (as double bits)
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -874,12 +896,13 @@ __global__ void fusedUpdateKernel
         const bool prevSolid = IMPERM && solid[c];
         if (IMPERM && prevSolid)
         {
-            // inside the bullet at t^n: not advanced (normally empty: its content was handed over)
+            // inside the bullet at t^n: not advanced. Normally EMPTY (content handed over when it was
+            // covered); only a cell covered with no fluid neighbour keeps ("holds") its content
             const scalar Vh = V[c];
             const scalar rh = rho[c];
             const vec3 ruh = rhoU[c];
             const scalar rEh = rhoE[c];
-            const bool newSolid = bulletInside(bl.C[c], bl);
+            const bool newSolid = bulletInside(bl.C[c], bl, c);
             solid[c] = newSolid ? 1 : 0;
             bl.solidMask[c] = newSolid ? scalar(1) : scalar(0);
             ta.event[c] = newSolid ? 0 : 2;
@@ -892,11 +915,13 @@ __global__ void fusedUpdateKernel
             pa.U = U; pa.e = e; pa.T = T; pa.psi = psi; pa.p = p; pa.cOut = cOut; pa.rhoE = rhoE;
             pa.gamma = gamma; pa.eMin = eMin; pa.Cv = Cv; pa.R = R; pa.vBullet = bl.vBullet;
             pa.eSolid = bl.eSolid; pa.rare = rare; pa.counts = counts;
+            pa.eFloorSlot = 5; pa.rhoMin = rhoMin;
             writePrimitives(c, rh, ruh, rEh, Vh, pa, false);
             if (BUDGET)
             {
                 bq[5] = rh*Vh; bq[6] = rEh*Vh;
                 bq[7] = sqrt(ruh.x*ruh.x + ruh.y*ruh.y + ruh.z*ruh.z)*Vh;
+                bq[8] = ruh.x*Vh; bq[9] = ruh.y*Vh; bq[10] = ruh.z*Vh;
             }
         }
         else
@@ -970,9 +995,9 @@ __global__ void fusedUpdateKernel
         // --- immersed-boundary bullet (prescribed translation)
         if (IMPERM)
         {
-            // fluid at t^n: advanced normally; if the bullet covers it now its content is handed
-            // to its fluid neighbours by the transfer kernels after this one
-            const bool newSolid = bulletInside(bl.C[c], bl);
+            // fluid at t^n: advanced normally; if the bullet covers it now, its content is handed
+            // to its fluid neighbours by the transfer kernels after this one (no gas is held)
+            const bool newSolid = bulletInside(bl.C[c], bl, c);
             solid[c] = newSolid ? 1 : 0;
             bl.solidMask[c] = newSolid ? scalar(1) : scalar(0);
             ta.event[c] = newSolid ? 1 : 0;
@@ -1040,11 +1065,35 @@ __global__ void fusedUpdateKernel
             bq[4] = (rE - rE0)*Vc;
             bq[5] = r*Vc; bq[6] = rE*Vc;
             bq[7] = sqrt(ru.x*ru.x + ru.y*ru.y + ru.z*ru.z)*Vc;
+            bq[8] = ru.x*Vc; bq[9] = ru.y*Vc; bq[10] = ru.z*Vc;
         }
         }   // fluid at t^n
 
     }   // c < nCells
-    if (BUDGET) budgetBlockStore<256, NBQ>(bq, budgetPart);
+    if (BUDGET)
+    {
+        budgetBlockStore<256, NBQ>(bq, budgetPart);
+        // physical sanity on dense steps: max T and max |U| over the cells this block holds
+        double tm = 0, um = 0;
+        if (c < nCells)
+        {
+            tm = T[c];
+            const vec3 uu = U[c];
+            um = sqrt(uu.x*uu.x + uu.y*uu.y + uu.z*uu.z);
+            if (!(tm >= 0)) tm = 1e300;          // NaN -> "huge", so the gate fires
+            if (!(um >= 0)) um = 1e300;
+        }
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            tm = fmax(tm, __shfl_down_sync(0xffffffff, tm, off));
+            um = fmax(um, __shfl_down_sync(0xffffffff, um, off));
+        }
+        if ((threadIdx.x & 31) == 0)
+        {
+            atomicMaxNonNeg(&sanity[0], tm);
+            atomicMaxNonNeg(&sanity[1], um);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,6 +1197,7 @@ public:
     double* wallRates_;                // device, 4: wall momentum xyz, energy INTO the gas per s
     vec3 uWall_;
     transferArgs ta_;                  // cover/uncover lists and scratch (impermeable bullet)
+    unsigned char* noSolid_;           // device, nCells: 1 = has a face on an open (non-wall) patch
     scalar vBullet_, eSolid_;
 
     fusedStep(const fvMesh& mesh, const psiThermo& thermo)
@@ -1162,7 +1212,8 @@ public:
         c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
         sumMagSfInt_(0), sumV_(0),
         arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float"),
-        imperm_(false), solid_(nullptr), wallRates_(nullptr), vBullet_(0), eSolid_(0)
+        imperm_(false), solid_(nullptr), wallRates_(nullptr), vBullet_(0), eSolid_(0),
+        noSolid_(nullptr)
     {
         std::memset(&ta_, 0, sizeof(ta_));
         uWall_.x = 0; uWall_.y = 0; uWall_.z = 0;
@@ -1255,6 +1306,7 @@ public:
         cudaFree(dMax_); cudaFree(dSums_);
         cudaFree(c_); cudaFree(dcOverMagSf_); cudaFree(halfInvV_);
         if (solid_) cudaFree(solid_);
+        if (noSolid_) cudaFree(noSolid_);
         cudaFree(wallRates_);
         if (ta_.cov)
         {
@@ -1277,6 +1329,25 @@ public:
         uWall_.x = 0; uWall_.y = 0; uWall_.z = vBullet;
         vBullet_ = vBullet; eSolid_ = bl.eSolid;
         if (!solid_) cudaMalloc((void**)&solid_, nCells_*sizeof(unsigned char));
+        if (!noSolid_)
+        {
+            std::vector<unsigned char> h(nCells_, 0);
+            label nOpen = 0;
+            forAll(mesh.boundary(), pi)
+            {
+                if (mesh.boundary()[pi].type() == "wall") continue;
+                const label n = mesh.boundary()[pi].size();
+                if (n == 0) continue;
+                std::vector<label> fc(n);
+                cudaMemcpy(fc.data(), mesh.boundary()[pi].faceCells().data(), n*sizeof(label),
+                           cudaMemcpyDeviceToHost);
+                for (label i = 0; i < n; ++i) { if (!h[fc[i]]) ++nOpen; h[fc[i]] = 1; }
+                Info<< "impermeable bullet: cells next to open patch " << mesh.boundary()[pi].name()
+                    << " (" << mesh.boundary()[pi].type() << ") are never solid" << endl;
+            }
+            cudaMalloc((void**)&noSolid_, nCells_*sizeof(unsigned char));
+            cudaMemcpy(noSolid_, h.data(), nCells_*sizeof(unsigned char), cudaMemcpyHostToDevice);
+        }
         if (!ta_.cov)
         {
             ta_.cap = int(nCells_/64 > 65536 ? nCells_/64 : 65536);
@@ -1301,13 +1372,16 @@ public:
         pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
         pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
         pa.vBullet = vBullet; pa.eSolid = bl.eSolid; pa.rare = nullptr; pa.counts = nullptr;
+        pa.eFloorSlot = 5; pa.rhoMin = 0;
         double* dRem = nullptr;
         cudaMalloc((void**)&dRem, 2*sizeof(double));
         cudaMemset(dRem, 0, 2*sizeof(double));
         const int bs = 256;
+        bulletArgs bli = bl;
+        bli.noSolid = noSolid_;
         initSolidKernel<<<(nCells_ + bs - 1)/bs, bs>>>
         (
-            nCells_, bl, solid_, rho.getField().data(),
+            nCells_, bli, solid_, rho.getField().data(),
             reinterpret_cast<vec3*>(rhoU.getField().data()), rhoE.getField().data(),
             mesh.V().getField().data(), pa, dRem
         );
@@ -1320,6 +1394,7 @@ public:
     }
 
     const unsigned char* solidFlags() const { return imperm_ ? solid_ : nullptr; }
+    const unsigned char* noSolidFlags() const { return imperm_ ? noSolid_ : nullptr; }
 
     //- debug: report boundary faces with bad thermo values (returns the count)
     unsigned long long checkBoundary
@@ -1535,7 +1610,8 @@ public:
         unsigned long long* counts,
         const bool bulletOn, const bool pFromNewPsi, const bulletArgs& bl,
         double* budgetPart = nullptr,
-        double* rare = nullptr
+        double* rare = nullptr,
+        unsigned long long* sanity = nullptr
     )
     {
         const int bs = 256;      // budgetBlockStore<256> assumes this
@@ -1557,7 +1633,8 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare, solid_, ta_
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare, solid_, ta_, \
+            sanity
         const bool imp = imperm_ && bulletOn;
         if (budgetPart)
         {
@@ -1587,6 +1664,7 @@ public:
             pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
             pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
             pa.vBullet = vBullet_; pa.eSolid = eSolid_; pa.rare = rare; pa.counts = counts;
+            pa.eFloorSlot = 15; pa.rhoMin = rhoMin;
             const label* oS = mesh.lduAddr().ownerStartAddr().data();
             const label* nb = mesh.neighbour().data();
             const label* lS = mesh.lduAddr().losortStartAddr().data();
