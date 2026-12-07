@@ -84,6 +84,7 @@ __device__ inline double blockSum(double v)
 //    reduction (max of amaxSf*deltaCoeffs/magSf via a precomputed per-face factor,
 //    and sum(amaxSf*deltaCoeffs) for the mean) - no separate Courant pass.
 // ---------------------------------------------------------------------------
+template<bool IMPERM>
 __global__ void fluxCourantKernel
 (
     const scalar* __restrict__ rhoCell,
@@ -105,15 +106,81 @@ __global__ void fluxCourantKernel
     const int isTadmor,
     const int doCourant,
     unsigned long long* __restrict__ maxRate,
-    double* __restrict__ sumAdc
+    double* __restrict__ sumAdc,
+    const unsigned char* __restrict__ solid,   // IMPERM: 1 = inside the bullet at t^n
+    const vec3 uWall,                          // IMPERM: bullet velocity
+    const scalar gammaW,                       // IMPERM: ratio of specific heats
+    double* __restrict__ wallRates             // IMPERM: [4] momentum xyz, energy INTO the gas per s
 )
 {
     const label face = blockIdx.x*blockDim.x + threadIdx.x;
     double rate = 0, adc = 0;
+    double gW0 = 0, gW1 = 0, gW2 = 0, gW3 = 0;
+    bool isWall = false;
     if (face < nFaces)
     {
         const label o = own[face];
         const label n = nei[face];
+        const bool so = IMPERM && solid[o];
+        const bool sn = IMPERM && solid[n];
+        if (IMPERM && (so || sn))
+        {
+            // ---- impermeable bullet (Fable round 4, step A): no mass through the bullet surface.
+            // solid|solid: nothing crosses. fluid|solid: moving-wall flux from the fluid side only,
+            // exact wall pressure (shock for m > 0, isentropic fan for m < 0, 0 beyond cavitation).
+            const vec3 sf = Sf[face];
+            const scalar mSf = magSfArr[face];
+            scalar amaxSfVal = 0;
+            if (so && sn)
+            {
+                phiOut[face] = 0;
+                vec3 z; z.x = 0; z.y = 0; z.z = 0;
+                phiUpOut[face] = z;
+                phiEpOut[face] = 0;
+            }
+            else
+            {
+                isWall = true;
+                const label F = so ? n : o;            // the fluid cell
+                const scalar sgn = sn ? scalar(1) : scalar(-1);   // n_FS = sgn*Sf/|Sf| (fluid -> solid)
+                const scalar rhoF = rhoCell[F];
+                const vec3 rUF = rhoUCell[F];
+                const scalar invR = scalar(1.0)/rhoF;
+                const scalar uxF = rUF.x*invR, uyF = rUF.y*invR, uzF = rUF.z*invR;
+                const scalar pF = rhoF/psiCell[F];
+                const scalar cF = cCell[F];
+                const scalar dux = uxF - uWall.x, duy = uyF - uWall.y, duz = uzF - uWall.z;
+                const scalar un = sgn*(dux*sf.x + duy*sf.y + duz*sf.z)/mSf;   // into the wall
+                const scalar m = un/cF;
+                scalar pw;
+                if (m >= scalar(0))
+                {
+                    const scalar a = scalar(0.25)*(gammaW + scalar(1));
+                    pw = pF*(scalar(1) + gammaW*a*m*m + gammaW*m*sqrt(scalar(1) + a*a*m*m));
+                }
+                else
+                {
+                    const scalar b = scalar(1) + scalar(0.5)*(gammaW - scalar(1))*m;
+                    pw = (b > scalar(0)) ? pF*pow(b, scalar(2)*gammaW/(gammaW - scalar(1))) : scalar(0);
+                }
+                phiOut[face] = 0;
+                vec3 fu; fu.x = pw*sf.x; fu.y = pw*sf.y; fu.z = pw*sf.z;
+                phiUpOut[face] = fu;
+                const scalar fe = pw*(uWall.x*sf.x + uWall.y*sf.y + uWall.z*sf.z);
+                phiEpOut[face] = fe;
+                amaxSfVal = (cF + sqrt(dux*dux + duy*duy + duz*duz))*mSf;
+                // into the gas: the fluid cell loses the face flux if it is the owner (sgn +1)
+                gW0 = -sgn*fu.x; gW1 = -sgn*fu.y; gW2 = -sgn*fu.z; gW3 = -sgn*fe;
+            }
+            amaxSfOut[face] = amaxSfVal;
+            if (doCourant)
+            {
+                rate = amaxSfVal*dcOverMagSf[face];
+                adc = deltaCoeffs[face]*amaxSfVal;
+            }
+        }
+        else
+        {
         const scalar rho_p = rhoCell[o];
         const scalar rho_n = rhoCell[n];
         const vec3 rhoU_p = rhoUCell[o];
@@ -179,6 +246,25 @@ __global__ void fluxCourantKernel
         {
             rate = amaxSfVal*dcOverMagSf[face];
             adc = deltaCoeffs[face]*amaxSfVal;
+        }
+        }   // fluid|fluid
+    }
+    if (IMPERM)
+    {
+        if (__any_sync(0xffffffff, isWall))
+        {
+            for (int off = 16; off > 0; off >>= 1)
+            {
+                gW0 += __shfl_down_sync(0xffffffff, gW0, off);
+                gW1 += __shfl_down_sync(0xffffffff, gW1, off);
+                gW2 += __shfl_down_sync(0xffffffff, gW2, off);
+                gW3 += __shfl_down_sync(0xffffffff, gW3, off);
+            }
+            if ((threadIdx.x & 31) == 0)
+            {
+                atomicAdd(&wallRates[0], gW0); atomicAdd(&wallRates[1], gW1);
+                atomicAdd(&wallRates[2], gW2); atomicAdd(&wallRates[3], gW3);
+            }
         }
     }
     if (doCourant)
@@ -357,11 +443,20 @@ __global__ void boundaryFluxKernel
     scalar* __restrict__ phiPatch,     // phi.boundaryField()[patchi]
     scalar* __restrict__ phiCat,       // concatenated boundary arrays (offset applied)
     vec3*   __restrict__ phiUpCat,
-    scalar* __restrict__ phiEpCat
+    scalar* __restrict__ phiEpCat,
+    const label* __restrict__ faceCells,
+    const unsigned char* __restrict__ solid   // impermeable bullet: faces of solid cells carry nothing
 )
 {
     const label i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (solid && solid[faceCells[i]])
+    {
+        phiPatch[i] = 0; phiCat[i] = 0;
+        vec3 z; z.x = 0; z.y = 0; z.z = 0;
+        phiUpCat[i] = z; phiEpCat[i] = 0;
+        return;
+    }
     const vec3 U = UB[i];
     const vec3 sf = SfB[i];
     const scalar Un = U.x*sf.x + U.y*sf.y + U.z*sf.z;
@@ -423,12 +518,13 @@ __global__ void courantCellSumKernel
     const scalar* __restrict__ amaxSf,
     const scalar* __restrict__ halfInvV,
     unsigned long long* __restrict__ maxRate,
-    double* __restrict__ sums          // [0] sum(0.5*sum amaxSf) [1] unused (sum V precomputed)
+    double* __restrict__ sums,         // [0] sum(0.5*sum amaxSf) [1] unused (sum V precomputed)
+    const unsigned char* __restrict__ solid   // impermeable bullet: solid cells are not advanced
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
     double r = 0, a = 0, v = 0;
-    if (c < nCells)
+    if (c < nCells && !(solid && solid[c]))
     {
         double s = 0;
         for (label f = ownStart[c]; f < ownStart[c+1]; ++f) s += amaxSf[f];
@@ -461,7 +557,257 @@ struct bulletArgs
     int nBins;
 };
 
-template<bool BULLET, bool P_FROM_NEW_PSI, bool BUDGET>
+__device__ inline bool bulletInside(const vec3 x, const bulletArgs& bl)
+{
+    const scalar s = x.z - bl.zNose;
+    if (s < scalar(0) || s > bl.length) return false;
+    scalar fb = s/bl.length*scalar(bl.nBins - 1);
+    int i0 = (int)fb;
+    if (i0 < 0) i0 = 0;
+    if (i0 > bl.nBins - 2) i0 = bl.nBins - 2;
+    const scalar frac = fb - scalar(i0);
+    const scalar Rs = bl.radii[i0]*(scalar(1) - frac) + bl.radii[i0 + 1]*frac;
+    return (x.x*x.x + x.y*x.y <= Rs*Rs);
+}
+
+// --- impermeable bullet: cover/uncover transfers (Fable round 4). A cell the bullet covers
+//     hands its content to its fluid face-neighbours (area-weighted); a cell it uncovers is
+//     filled from its fluid neighbours, donor j giving w V_new/(V_j + sum w V_new) of its whole
+//     content (positive, conservative; one equal donor ends at half density). Lists are built
+//     with atomics, but every target/donor sums in its own fixed face order -> deterministic.
+struct transferArgs
+{
+    label* cov; label* unc; label* tgt; label* don;
+    int* n;                    // [0] covered [1] uncovered [2] targets [3] donors
+    unsigned char* event;      // per cell: 1 covered this step, 2 uncovered this step, else 0
+    unsigned int* flag;        // per cell: marked as target/donor (cleared after use)
+    double* scrA;              // per cell: covered W / uncovered A (fluid face area)
+    double* scrB;              // per cell: donor D = sum w V_new
+    int cap;
+};
+
+struct primArgs
+{
+    vec3* U; scalar* e; scalar* T; scalar* psi; scalar* p; scalar* cOut; scalar* rhoE;
+    scalar gamma, eMin, Cv, R, vBullet, eSolid;
+    double* rare; unsigned long long* counts;
+};
+
+//- primitives from the conserved state of one cell (same formulas and order as the update tail);
+//  an EMPTY cell (solid, content handed over) gets a benign state that no flux ever reads
+__device__ inline void writePrimitives
+(
+    const label c, const scalar r, const vec3 ru, scalar rE, const scalar Vc,
+    const primArgs& pa, const bool floorE
+)
+{
+    if (!(r > scalar(0)))
+    {
+        vec3 u; u.x = 0; u.y = 0; u.z = pa.vBullet;
+        const scalar Tc = pa.eSolid/pa.Cv;
+        const scalar ps = scalar(1)/(pa.R*Tc);
+        pa.U[c] = u; pa.e[c] = pa.eSolid; pa.T[c] = Tc; pa.psi[c] = ps;
+        pa.cOut[c] = sqrt(pa.gamma*(scalar(1.0)/ps));
+        // p must stay POSITIVE: RapidCFD's wall energy BC evaluates he(p_b, T_b) = hs - p/rho(p, T),
+        // which is 0/0 at p = 0 - NaN in the wall e_b, T_b, psi_b, rho_b of covered cells that
+        // poisoned the first update after the tail uncovered them (tube test, 2026-12-07)
+        pa.p[c] = scalar(1e5);
+        return;
+    }
+    vec3 u; u.x = ru.x/r; u.y = ru.y/r; u.z = ru.z/r;
+    const scalar ke = scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z);
+    scalar ei = rE/r - ke;
+    if (floorE && (!isfinite(ei) || ei < pa.eMin))
+    {
+        atomicAdd(&pa.counts[isfinite(ei) ? 2 : 3], 1ULL);
+        ei = pa.eMin;
+        const scalar rEf = r*(ei + ke);
+        if (pa.rare && isfinite(rE)) atomicAdd(&pa.rare[5], (rEf - rE)*Vc);
+        rE = rEf;
+        pa.rhoE[c] = rE;
+    }
+    const scalar Tc = ei/pa.Cv;
+    const scalar psiNew = scalar(1)/(pa.R*Tc);
+    pa.U[c] = u; pa.e[c] = ei; pa.T[c] = Tc; pa.psi[c] = psiNew;
+    {
+        const scalar rPsi = scalar(1.0)/psiNew;
+        pa.cOut[c] = sqrt(pa.gamma*rPsi);
+    }
+    pa.p[c] = r/psiNew;
+}
+
+__device__ inline void listPush(label* list, int* n, const int cap, const label v, double* rare)
+{
+    const int i = atomicAdd(n, 1);
+    if (i < cap) list[i] = v;
+    else if (rare) atomicAdd(&rare[14], 1.0);
+}
+
+__device__ inline void markOnce(const transferArgs& ta, const label j, label* list, int* n, double* rare)
+{
+    if (atomicCAS(&ta.flag[j], 0u, 1u) == 0u) listPush(list, n, ta.cap, j, rare);
+}
+
+#define TA_FACES(cell, BODY) \
+    for (label f_ = ownStart[cell]; f_ < ownStart[cell + 1]; ++f_) { const label nb = nei[f_]; const label fc = f_; BODY } \
+    for (label k_ = losortStart[cell]; k_ < losortStart[cell + 1]; ++k_) { const label fc = losort[k_]; const label nb = own[fc]; BODY }
+
+// C1: covered cells - fluid face area W, mark fluid neighbours as targets
+__global__ void coverWeightsKernel
+(
+    const label* __restrict__ ownStart, const label* __restrict__ nei,
+    const label* __restrict__ losortStart, const label* __restrict__ losort, const label* __restrict__ own,
+    const scalar* __restrict__ magSf, const unsigned char* __restrict__ solid,
+    const transferArgs ta, double* rare
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[0] || i >= ta.cap) return;
+    const label c = ta.cov[i];
+    double W = 0;
+    TA_FACES(c, if (!solid[nb] && ta.event[nb] != 2) { W += magSf[fc]; markOnce(ta, nb, ta.tgt, &ta.n[2], rare); })
+    ta.scrA[c] = W;
+    if (W <= 0 && rare) atomicAdd(&rare[12], 1.0);   // no fluid neighbour: content stays (held)
+}
+
+// C2: targets gather the covered neighbours' content (fixed face order)
+__global__ void coverGatherKernel
+(
+    const label* __restrict__ ownStart, const label* __restrict__ nei,
+    const label* __restrict__ losortStart, const label* __restrict__ losort, const label* __restrict__ own,
+    const scalar* __restrict__ magSf, const scalar* __restrict__ V,
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    const transferArgs ta, const primArgs pa
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[2] || i >= ta.cap) return;
+    const label j = ta.tgt[i];
+    double m = 0, mx = 0, my = 0, mz = 0, en = 0;
+    TA_FACES(j, if (ta.event[nb] == 1 && ta.scrA[nb] > 0) { const double w = magSf[fc]/ta.scrA[nb]*V[nb]; m += w*rho[nb]; const vec3 q = rhoU[nb]; mx += w*q.x; my += w*q.y; mz += w*q.z; en += w*rhoE[nb]; })
+    const scalar Vj = V[j];
+    const scalar r = rho[j] + m/Vj;
+    vec3 ru = rhoU[j]; ru.x += mx/Vj; ru.y += my/Vj; ru.z += mz/Vj;
+    const scalar rE = rhoE[j] + en/Vj;
+    rho[j] = r; rhoU[j] = ru; rhoE[j] = rE;
+    writePrimitives(j, r, ru, rE, Vj, pa, true);
+    ta.flag[j] = 0;
+}
+
+// C3: empty the covered cells whose content was handed over
+__global__ void coverClearKernel
+(
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    const scalar* __restrict__ V, const transferArgs ta, const primArgs pa
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[0] || i >= ta.cap) return;
+    const label c = ta.cov[i];
+    if (ta.scrA[c] > 0)
+    {
+        vec3 z; z.x = 0; z.y = 0; z.z = 0;
+        rho[c] = 0; rhoU[c] = z; rhoE[c] = 0;
+        writePrimitives(c, 0, z, 0, V[c], pa, false);
+    }
+}
+
+// U1: uncovered cells - donor face area A, mark donors
+__global__ void uncoverWeightsKernel
+(
+    const label* __restrict__ ownStart, const label* __restrict__ nei,
+    const label* __restrict__ losortStart, const label* __restrict__ losort, const label* __restrict__ own,
+    const scalar* __restrict__ magSf, const unsigned char* __restrict__ solid,
+    const transferArgs ta, double* rare
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[1] || i >= ta.cap) return;
+    const label k = ta.unc[i];
+    double A = 0;
+    TA_FACES(k, if (!solid[nb] && ta.event[nb] != 2) { A += magSf[fc]; markOnce(ta, nb, ta.don, &ta.n[3], rare); })
+    ta.scrA[k] = A;
+    if (A <= 0 && rare) atomicAdd(&rare[13], 1.0);
+}
+
+// U2: donors - D = sum over uncovered neighbours of w V_new
+__global__ void donorSumKernel
+(
+    const label* __restrict__ ownStart, const label* __restrict__ nei,
+    const label* __restrict__ losortStart, const label* __restrict__ losort, const label* __restrict__ own,
+    const scalar* __restrict__ magSf, const scalar* __restrict__ V, const transferArgs ta
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[3] || i >= ta.cap) return;
+    const label j = ta.don[i];
+    double D = 0;
+    TA_FACES(j, if (ta.event[nb] == 2 && ta.scrA[nb] > 0) { D += magSf[fc]/ta.scrA[nb]*V[nb]; })
+    ta.scrB[j] = D;
+}
+
+// U3: uncovered cells gather their donors' fractions (donor content not yet reduced)
+__global__ void uncoverGatherKernel
+(
+    const label* __restrict__ ownStart, const label* __restrict__ nei,
+    const label* __restrict__ losortStart, const label* __restrict__ losort, const label* __restrict__ own,
+    const scalar* __restrict__ magSf, const scalar* __restrict__ V, const unsigned char* __restrict__ solid,
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    const transferArgs ta, const primArgs pa
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[1] || i >= ta.cap) return;
+    const label k = ta.unc[i];
+    const scalar Vk = V[k];
+    double m = rho[k]*Vk;              // held content (normally 0)
+    const vec3 h = rhoU[k];
+    double mx = h.x*Vk, my = h.y*Vk, mz = h.z*Vk, en = rhoE[k]*Vk;
+    if (ta.scrA[k] > 0)
+    {
+        TA_FACES(k, if (!solid[nb] && ta.event[nb] != 2) { const double f = magSf[fc]/ta.scrA[k]*Vk/(V[nb] + ta.scrB[nb])*V[nb]; m += f*rho[nb]; const vec3 q = rhoU[nb]; mx += f*q.x; my += f*q.y; mz += f*q.z; en += f*rhoE[nb]; })
+    }
+    const scalar r = m/Vk;
+    vec3 ru; ru.x = mx/Vk; ru.y = my/Vk; ru.z = mz/Vk;
+    const scalar rE = en/Vk;
+    rho[k] = r; rhoU[k] = ru; rhoE[k] = rE;
+    writePrimitives(k, r, ru, rE, Vk, pa, true);
+}
+
+// U4: donors keep V_j/(V_j + D_j) of their content
+__global__ void donorScaleKernel
+(
+    const scalar* __restrict__ V,
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    const transferArgs ta, const primArgs pa
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ta.n[3] || i >= ta.cap) return;
+    const label j = ta.don[i];
+    const scalar Vj = V[j];
+    const scalar sc = Vj/(Vj + ta.scrB[j]);
+    const scalar r = rho[j]*sc;
+    vec3 ru = rhoU[j]; ru.x *= sc; ru.y *= sc; ru.z *= sc;
+    const scalar rE = rhoE[j]*sc;
+    rho[j] = r; rhoU[j] = ru; rhoE[j] = rE;
+    writePrimitives(j, r, ru, rE, Vj, pa, true);
+    ta.flag[j] = 0;
+}
+
+__global__ void initSolidKernel
+(
+    const label nCells, const bulletArgs bl, unsigned char* __restrict__ solid
+)
+{
+    const label c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= nCells) return;
+    const bool in = bulletInside(bl.C[c], bl);
+    solid[c] = in ? 1 : 0;
+    bl.solidMask[c] = in ? scalar(1) : scalar(0);
+}
+
+template<bool BULLET, bool P_FROM_NEW_PSI, bool BUDGET, bool IMPERM>
 __global__ void fusedUpdateKernel
 (
     const label nCells,
@@ -495,7 +841,9 @@ __global__ void fusedUpdateKernel
     unsigned long long* __restrict__ counts,   // rho(below,nonfinite), e(below,nonfinite)
     const bulletArgs bl,
     double* __restrict__ budgetPart,           // [gridDim.x][NBQ] (budget.H), BUDGET only
-    double* __restrict__ rare                  // [NRARE] every step: floor mass, bullet dP, dE
+    double* __restrict__ rare,                 // [NRARE] every step: floor mass, bullet dP, dE
+    unsigned char* __restrict__ solid,         // IMPERM: in t^n, out t^{n+1}
+    const transferArgs ta                      // IMPERM: cover/uncover lists
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -508,9 +856,41 @@ __global__ void fusedUpdateKernel
     if (c < nCells)
     {
 
-        // --- gather the flux divergence (deterministic order)
+        // --- gather the flux divergence (deterministic order); a cell inside the impermeable
+        //     bullet at t^n is not advanced: it HOLDS its content until the tail uncovers it
+        const bool prevSolid = IMPERM && solid[c];
+        if (IMPERM && prevSolid)
+        {
+            // inside the bullet at t^n: not advanced (normally empty: its content was handed over)
+            const scalar Vh = V[c];
+            const scalar rh = rho[c];
+            const vec3 ruh = rhoU[c];
+            const scalar rEh = rhoE[c];
+            const bool newSolid = bulletInside(bl.C[c], bl);
+            solid[c] = newSolid ? 1 : 0;
+            bl.solidMask[c] = newSolid ? scalar(1) : scalar(0);
+            ta.event[c] = newSolid ? 0 : 2;
+            if (!newSolid)
+            {
+                listPush(ta.unc, &ta.n[1], ta.cap, c, rare);
+                if (rare) atomicAdd(&rare[7], 1.0);
+            }
+            primArgs pa;
+            pa.U = U; pa.e = e; pa.T = T; pa.psi = psi; pa.p = p; pa.cOut = cOut; pa.rhoE = rhoE;
+            pa.gamma = gamma; pa.eMin = eMin; pa.Cv = Cv; pa.R = R; pa.vBullet = bl.vBullet;
+            pa.eSolid = bl.eSolid; pa.rare = rare; pa.counts = counts;
+            writePrimitives(c, rh, ruh, rEh, Vh, pa, false);
+            if (BUDGET)
+            {
+                bq[5] = rh*Vh; bq[6] = rEh*Vh;
+                bq[7] = sqrt(ruh.x*ruh.x + ruh.y*ruh.y + ruh.z*ruh.z)*Vh;
+            }
+        }
+        else
+        {
         scalar sR = 0, sE = 0;
         scalar sUx = 0, sUy = 0, sUz = 0;
+        {
         for (label f = ownStart[c]; f < ownStart[c+1]; ++f)
         {
             sR += phi[f]; sE += phiEp[f];
@@ -528,6 +908,7 @@ __global__ void fusedUpdateKernel
             sR += phiB[g]; sE += phiEpB[g];
             const vec3 q = phiUpB[g]; sUx += q.x; sUy += q.y; sUz += q.z;
         }
+        }
 
         const scalar Vc = V[c];
         const scalar dtV = dt/Vc;
@@ -537,7 +918,12 @@ __global__ void fusedUpdateKernel
 
         // --- density + counted floor (legacy: solve, then max(rho, rhoMin))
         scalar r = rho0 - dtV*sR;
-        if (!isfinite(r)) { atomicAdd(&counts[1], 1ULL); r = rhoMin; }
+        if (!isfinite(r))
+        {
+            atomicAdd(&counts[1], 1ULL);
+            atomicCAS(&counts[6], 0ULL, (unsigned long long)(c) + 1ULL);   // first bad cell (diagnostic)
+            r = rhoMin;
+        }
         else if (r < rhoMin)
         {
             atomicAdd(&counts[0], 1ULL);
@@ -569,7 +955,21 @@ __global__ void fusedUpdateKernel
         const scalar psiOld = psi[c];
 
         // --- immersed-boundary bullet (prescribed translation)
-        if (BULLET)
+        if (IMPERM)
+        {
+            // fluid at t^n: advanced normally; if the bullet covers it now its content is handed
+            // to its fluid neighbours by the transfer kernels after this one
+            const bool newSolid = bulletInside(bl.C[c], bl);
+            solid[c] = newSolid ? 1 : 0;
+            bl.solidMask[c] = newSolid ? scalar(1) : scalar(0);
+            ta.event[c] = newSolid ? 1 : 0;
+            if (newSolid)
+            {
+                listPush(ta.cov, &ta.n[0], ta.cap, c, rare);
+                if (rare) atomicAdd(&rare[6], 1.0);
+            }
+        }
+        else if (BULLET)
         {
             const vec3 x = bl.C[c];
             const scalar s = x.z - bl.zNose;
@@ -628,6 +1028,7 @@ __global__ void fusedUpdateKernel
             bq[5] = r*Vc; bq[6] = rE*Vc;
             bq[7] = sqrt(ru.x*ru.x + ru.y*ru.y + ru.z*ru.z)*Vc;
         }
+        }   // fluid at t^n
 
     }   // c < nCells
     if (BUDGET) budgetBlockStore<256, NBQ>(bq, budgetPart);
@@ -685,6 +1086,28 @@ __global__ void boundaryDerivedKernel
     rhoEB[i] = rb*(eB[i] + scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z));
 }
 
+// debug: count patch faces whose rho/psi/T/p/e boundary values are non-finite or rho,T <= 0
+__global__ void boundaryCheckKernel
+(
+    const label n, const label* __restrict__ faceCells,
+    const scalar* __restrict__ rhoB, const scalar* __restrict__ psiB, const scalar* __restrict__ TB,
+    const scalar* __restrict__ pB, const scalar* __restrict__ eB,
+    unsigned long long* __restrict__ out      // [0] count [1] 1 + first cell
+)
+{
+    const label i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const bool b[7] = { !isfinite(rhoB[i]), !isfinite(psiB[i]), !isfinite(TB[i]), !isfinite(pB[i]),
+                        !isfinite(eB[i]), !(TB[i] > scalar(0)), rhoB[i] < scalar(0) };
+    bool bad = false;
+    for (int k = 0; k < 7; ++k) if (b[k]) { atomicAdd(&out[2 + k], 1ULL); bad = true; }
+    if (bad)
+    {
+        atomicAdd(&out[0], 1ULL);
+        atomicCAS(&out[1], 0ULL, (unsigned long long)(faceCells[i]) + 1ULL);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // host-side context
 // ---------------------------------------------------------------------------
@@ -707,6 +1130,12 @@ public:
     scalar* halfInvV_;                 // device, nCells
     double sumMagSfInt_, sumV_;        // host constants for the mean Courant
     bool arithF32_;                    // EXPERIMENT: flux arithmetic in FP32 (fluxArith float)
+    bool imperm_;                      // impermeable bullet (bulletMode impermeable)
+    unsigned char* solid_;             // device, nCells: inside the bullet at the current time
+    double* wallRates_;                // device, 4: wall momentum xyz, energy INTO the gas per s
+    vec3 uWall_;
+    transferArgs ta_;                  // cover/uncover lists and scratch (impermeable bullet)
+    scalar vBullet_, eSolid_;
 
     fusedStep(const fvMesh& mesh, const psiThermo& thermo)
     :
@@ -719,8 +1148,13 @@ public:
         Cv_(0), R_(0), gamma_(0),
         c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
         sumMagSfInt_(0), sumV_(0),
-        arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float")
+        arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float"),
+        imperm_(false), solid_(nullptr), wallRates_(nullptr), vBullet_(0), eSolid_(0)
     {
+        std::memset(&ta_, 0, sizeof(ta_));
+        uWall_.x = 0; uWall_.y = 0; uWall_.z = 0;
+        cudaMalloc((void**)&wallRates_, 4*sizeof(double));
+        cudaMemset(wallRates_, 0, 4*sizeof(double));
         // --- boundary CSR: cell -> concatenated boundary-face indices
         const label nP = mesh.boundary().size();
         patchOffset_.assign(nP + 1, 0);
@@ -807,7 +1241,82 @@ public:
         cudaFree(phiB_); cudaFree(phiUpB_); cudaFree(phiEpB_);
         cudaFree(dMax_); cudaFree(dSums_);
         cudaFree(c_); cudaFree(dcOverMagSf_); cudaFree(halfInvV_);
+        if (solid_) cudaFree(solid_);
+        cudaFree(wallRates_);
+        if (ta_.cov)
+        {
+            cudaFree(ta_.cov); cudaFree(ta_.unc); cudaFree(ta_.tgt); cudaFree(ta_.don);
+            cudaFree(ta_.n); cudaFree(ta_.event); cudaFree(ta_.flag);
+            cudaFree(ta_.scrA); cudaFree(ta_.scrB);
+        }
     }
+
+    //- switch on the impermeable bullet and mark the cells inside it at the start time
+    void initImpermeable(const bulletArgs& bl, const scalar vBullet)
+    {
+        imperm_ = true;
+        uWall_.x = 0; uWall_.y = 0; uWall_.z = vBullet;
+        vBullet_ = vBullet; eSolid_ = bl.eSolid;
+        if (!solid_) cudaMalloc((void**)&solid_, nCells_*sizeof(unsigned char));
+        if (!ta_.cov)
+        {
+            ta_.cap = int(nCells_/64 > 65536 ? nCells_/64 : 65536);
+            cudaMalloc((void**)&ta_.cov, ta_.cap*sizeof(label));
+            cudaMalloc((void**)&ta_.unc, ta_.cap*sizeof(label));
+            cudaMalloc((void**)&ta_.tgt, ta_.cap*sizeof(label));
+            cudaMalloc((void**)&ta_.don, ta_.cap*sizeof(label));
+            cudaMalloc((void**)&ta_.n, 4*sizeof(int));
+            cudaMalloc((void**)&ta_.event, nCells_*sizeof(unsigned char));
+            cudaMalloc((void**)&ta_.flag, nCells_*sizeof(unsigned int));
+            cudaMalloc((void**)&ta_.scrA, nCells_*sizeof(double));
+            cudaMalloc((void**)&ta_.scrB, nCells_*sizeof(double));
+            cudaMemset(ta_.n, 0, 4*sizeof(int));
+            cudaMemset(ta_.event, 0, nCells_*sizeof(unsigned char));
+            cudaMemset(ta_.flag, 0, nCells_*sizeof(unsigned int));
+            cudaMemset(ta_.scrA, 0, nCells_*sizeof(double));
+            cudaMemset(ta_.scrB, 0, nCells_*sizeof(double));
+        }
+        const int bs = 256;
+        initSolidKernel<<<(nCells_ + bs - 1)/bs, bs>>>(nCells_, bl, solid_);
+    }
+
+    const unsigned char* solidFlags() const { return imperm_ ? solid_ : nullptr; }
+
+    //- debug: report boundary faces with bad thermo values (returns the count)
+    unsigned long long checkBoundary
+    (
+        const fvMesh& mesh, const volScalarField& rho, const volScalarField& psi,
+        const volScalarField& T, const volScalarField& p, const volScalarField& e, label& firstCell
+    )
+    {
+        unsigned long long* d = nullptr;
+        cudaMalloc((void**)&d, 9*sizeof(unsigned long long));
+        cudaMemset(d, 0, 9*sizeof(unsigned long long));
+        forAll(mesh.boundary(), pi)
+        {
+            const label n = mesh.boundary()[pi].size();
+            if (n == 0) continue;
+            boundaryCheckKernel<<<(n + 255)/256, 256>>>
+            (
+                n, mesh.boundary()[pi].faceCells().data(),
+                rho.boundaryField()[pi].data(), psi.boundaryField()[pi].data(),
+                T.boundaryField()[pi].data(), p.boundaryField()[pi].data(),
+                e.boundaryField()[pi].data(), d
+            );
+        }
+        unsigned long long h[9];
+        cudaMemcpy(h, d, sizeof(h), cudaMemcpyDeviceToHost);
+        cudaFree(d);
+        firstCell = h[1] ? label(h[1] - 1) : -1;
+        if (h[0])
+        {
+            Info<< "    debugBoundary detail: rho nonfinite " << scalar(h[2]) << ", psi " << scalar(h[3])
+                << ", T " << scalar(h[4]) << ", p " << scalar(h[5]) << ", e " << scalar(h[6])
+                << ", T<=0 " << scalar(h[7]) << ", rho<0 " << scalar(h[8]) << endl;
+        }
+        return h[0];
+    }
+    double* wallRates() { return wallRates_; }
 
     //- 2. boundary fluxes for every patch
     void boundaryFluxes
@@ -833,7 +1342,8 @@ public:
                 e.boundaryField()[pi].data(),
                 reinterpret_cast<const vec3*>(mesh.Sf().boundaryField()[pi].data()),
                 phi.boundaryField()[pi].data(),
-                phiB_ + off, phiUpB_ + off, phiEpB_ + off
+                phiB_ + off, phiUpB_ + off, phiEpB_ + off,
+                mesh.boundary()[pi].faceCells().data(), solidFlags()
             );
         }
     }
@@ -855,21 +1365,63 @@ public:
             cudaMemset(dSums_, 0, 2*sizeof(double));
         }
         const int bs = 256;
-        (arithF32_ ? fluxCourantKernelArithF32 : fluxCourantKernel)<<<(nIF_ + bs - 1)/bs, bs>>>
-        (
+        cudaMemset(wallRates_, 0, 4*sizeof(double));
+        if (arithF32_)
+        {
+            fluxCourantKernelArithF32<<<(nIF_ + bs - 1)/bs, bs>>>
+            (
             rho.getField().data(),
-            reinterpret_cast<const vec3*>(rhoU.getField().data()),
-            e.getField().data(), psi.getField().data(), c_,
-            mesh.owner().data(), mesh.neighbour().data(),
-            reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
-            mesh.magSf().getField().data(),
-            mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
-            dcOverMagSf_,
-            phi.getField().data(),
-            reinterpret_cast<vec3*>(phiUp.getField().data()),
-            phiEp.getField().data(), amaxSf.getField().data(),
-            nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_
-        );
+                reinterpret_cast<const vec3*>(rhoU.getField().data()),
+                e.getField().data(), psi.getField().data(), c_,
+                mesh.owner().data(), mesh.neighbour().data(),
+                reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
+                mesh.magSf().getField().data(),
+                mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
+                dcOverMagSf_,
+                phi.getField().data(),
+                reinterpret_cast<vec3*>(phiUp.getField().data()),
+                phiEp.getField().data(), amaxSf.getField().data(),
+                nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_
+                        );
+        }
+        else if (imperm_)
+        {
+            fluxCourantKernel<true><<<(nIF_ + bs - 1)/bs, bs>>>
+            (
+            rho.getField().data(),
+                reinterpret_cast<const vec3*>(rhoU.getField().data()),
+                e.getField().data(), psi.getField().data(), c_,
+                mesh.owner().data(), mesh.neighbour().data(),
+                reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
+                mesh.magSf().getField().data(),
+                mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
+                dcOverMagSf_,
+                phi.getField().data(),
+                reinterpret_cast<vec3*>(phiUp.getField().data()),
+                phiEp.getField().data(), amaxSf.getField().data(),
+                nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_,
+                solid_, uWall_, gamma_, wallRates_
+            );
+        }
+        else
+        {
+            fluxCourantKernel<false><<<(nIF_ + bs - 1)/bs, bs>>>
+            (
+            rho.getField().data(),
+                reinterpret_cast<const vec3*>(rhoU.getField().data()),
+                e.getField().data(), psi.getField().data(), c_,
+                mesh.owner().data(), mesh.neighbour().data(),
+                reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
+                mesh.magSf().getField().data(),
+                mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
+                dcOverMagSf_,
+                phi.getField().data(),
+                reinterpret_cast<vec3*>(phiUp.getField().data()),
+                phiEp.getField().data(), amaxSf.getField().data(),
+                nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_,
+                nullptr, uWall_, gamma_, nullptr
+            );
+        }
     }
 
     //- read back the folded faceDelta Courant: max rate and mean rate
@@ -905,7 +1457,7 @@ public:
                 mesh.lduAddr().losortStartAddr().data(),
                 amaxSf.getField().data(),
                 halfInvV_,
-                dMax_, dSums_
+                dMax_, dSums_, solidFlags()
             );
         }
         else
@@ -949,6 +1501,7 @@ public:
     {
         const int bs = 256;      // budgetBlockStore<256> assumes this
         const int gs = (nCells_ + bs - 1)/bs;
+        if (imperm_ && bulletOn) cudaMemset(ta_.n, 0, 4*sizeof(int));
         #define FU_ARGS \
             nCells_, \
             mesh.lduAddr().ownerStartAddr().data(), \
@@ -965,22 +1518,55 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare, solid_, ta_
+        const bool imp = imperm_ && bulletOn;
         if (budgetPart)
         {
-            if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  true><<<gs, bs>>>(FU_ARGS);
-            else if (bulletOn)            fusedUpdateKernel<true,  false, true><<<gs, bs>>>(FU_ARGS);
-            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  true><<<gs, bs>>>(FU_ARGS);
-            else                          fusedUpdateKernel<false, false, true><<<gs, bs>>>(FU_ARGS);
+            if (imp && pFromNewPsi)       fusedUpdateKernel<true,  true,  true,  true ><<<gs, bs>>>(FU_ARGS);
+            else if (imp)                 fusedUpdateKernel<true,  false, true,  true ><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  true,  false><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn)            fusedUpdateKernel<true,  false, true,  false><<<gs, bs>>>(FU_ARGS);
+            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  true,  false><<<gs, bs>>>(FU_ARGS);
+            else                          fusedUpdateKernel<false, false, true,  false><<<gs, bs>>>(FU_ARGS);
         }
         else
         {
-            if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  false><<<gs, bs>>>(FU_ARGS);
-            else if (bulletOn)            fusedUpdateKernel<true,  false, false><<<gs, bs>>>(FU_ARGS);
-            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  false><<<gs, bs>>>(FU_ARGS);
-            else                          fusedUpdateKernel<false, false, false><<<gs, bs>>>(FU_ARGS);
+            if (imp && pFromNewPsi)       fusedUpdateKernel<true,  true,  false, true ><<<gs, bs>>>(FU_ARGS);
+            else if (imp)                 fusedUpdateKernel<true,  false, false, true ><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  false, false><<<gs, bs>>>(FU_ARGS);
+            else if (bulletOn)            fusedUpdateKernel<true,  false, false, false><<<gs, bs>>>(FU_ARGS);
+            else if (pFromNewPsi)         fusedUpdateKernel<false, true,  false, false><<<gs, bs>>>(FU_ARGS);
+            else                          fusedUpdateKernel<false, false, false, false><<<gs, bs>>>(FU_ARGS);
         }
         #undef FU_ARGS
+        if (imp)
+        {
+            // cover then uncover transfers (small lists; threads past the device count exit)
+            primArgs pa;
+            pa.U = reinterpret_cast<vec3*>(U.getField().data());
+            pa.e = e.getField().data(); pa.T = T.getField().data(); pa.psi = psi.getField().data();
+            pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
+            pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
+            pa.vBullet = vBullet_; pa.eSolid = eSolid_; pa.rare = rare; pa.counts = counts;
+            const label* oS = mesh.lduAddr().ownerStartAddr().data();
+            const label* nb = mesh.neighbour().data();
+            const label* lS = mesh.lduAddr().losortStartAddr().data();
+            const label* lo = mesh.lduAddr().losortAddr().data();
+            const label* ow = mesh.owner().data();
+            const scalar* mS = mesh.magSf().getField().data();
+            const scalar* Vp = mesh.V().getField().data();
+            scalar* rp = rho.getField().data();
+            vec3* rUp = reinterpret_cast<vec3*>(rhoU.getField().data());
+            scalar* rEp = rhoE.getField().data();
+            const int lg = (ta_.cap + 255)/256;
+            coverWeightsKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, solid_, ta_, rare);
+            coverGatherKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, Vp, rp, rUp, rEp, ta_, pa);
+            coverClearKernel<<<lg, 256>>>(rp, rUp, rEp, Vp, ta_, pa);
+            uncoverWeightsKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, solid_, ta_, rare);
+            donorSumKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, Vp, ta_);
+            uncoverGatherKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, Vp, solid_, rp, rUp, rEp, ta_, pa);
+            donorScaleKernel<<<lg, 256>>>(Vp, rp, rUp, rEp, ta_, pa);
+        }
     }
 
     //- 5. boundary values after the update

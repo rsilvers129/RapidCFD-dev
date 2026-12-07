@@ -50,6 +50,7 @@ class floorGuard
     unsigned long long  hPatch_[4];      // this step, patch faces only
     unsigned long long  hTotal_[4];      // whole run
     unsigned long long  worstStepRho_, worstStepE_;
+    unsigned long long  firstBad_;       // 1 + index of a cell with non-finite rho this step (fused path)
 
     static void clampPtr(scalar* p, label n, scalar fv, unsigned long long* c)
     {
@@ -62,7 +63,7 @@ public:
 
     floorGuard()
     :
-        dCounts_(nullptr), worstStepRho_(0), worstStepE_(0)
+        dCounts_(nullptr), worstStepRho_(0), worstStepE_(0), firstBad_(0)
     {
         cudaMalloc(reinterpret_cast<void**>(&dCounts_), 8*sizeof(unsigned long long));
         cudaMemset(dCounts_, 0, 8*sizeof(unsigned long long));
@@ -103,6 +104,8 @@ public:
     {
         unsigned long long tmp[8];
         cudaMemcpy(tmp, dCounts_, 8*sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+        firstBad_ = tmp[6];
+        tmp[6] = 0;                      // slot 6 is the fused path's first-bad-cell marker, not a count
         for (int k = 0; k < 4; ++k) { hStep_[k] = tmp[k] + tmp[k+4]; hPatch_[k] = tmp[k+4]; }
         for (int k = 0; k < 4; ++k) hTotal_[k] += hStep_[k];
         if (hStep_[0] > worstStepRho_) worstStepRho_ = hStep_[0];
@@ -114,6 +117,7 @@ public:
     unsigned long long eFloor() const      { return hStep_[2]; }
     unsigned long long eNonFinite() const  { return hStep_[3]; }
     unsigned long long nonFinite() const   { return hStep_[1] + hStep_[3]; }
+    long firstBadCell() const { return firstBad_ ? long(firstBad_) - 1 : -1; }
     unsigned long long floorHits() const   { return hStep_[0] + hStep_[2]; }
 
     void report(Ostream& os) const

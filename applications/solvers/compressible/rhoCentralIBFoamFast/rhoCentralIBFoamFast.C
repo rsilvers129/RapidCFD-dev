@@ -123,6 +123,10 @@ int main(int argc, char *argv[])
         ));
         Info<< "fusedUpdate on: courant " << (courantCellSum ? "cellSum" : "faceDelta") << endl;
     }
+    const Switch debugBoundary
+    (
+        runTime.controlDict().lookupOrDefault<Switch>("debugBoundary", false)
+    );
     autoPtr<Foam::conservationBudget> budgetPtr;
     if (useFused)
     {
@@ -130,6 +134,50 @@ int main(int argc, char *argv[])
     }
     Foam::fastProbes fProbes(mesh, runTime);
     label budgetStep = 0;
+
+    // --- impermeable bullet (Fable round 4, step A; bulletMode impermeable). Default stays the
+    //     legacy porous enforcement until the tube tests pass.
+    const word bulletMode
+    (
+        runTime.controlDict().lookupOrDefault<word>("bulletMode", "porous")
+    );
+    const bool impermeable = useFused && bulletActive && bulletMode == "impermeable";
+    scalar hPath = 0, zDomainMin = 0;
+    label bulletDtCapped = 0;
+    if (impermeable)
+    {
+        Foam::bulletArgs bl0;
+        bl0.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
+        bl0.solidMask = solidMask.getField().data();
+        bl0.zNose = bulletZ0 + bulletV*runTime.value();
+        bl0.length = bulletLength; bl0.vBullet = bulletV; bl0.eSolid = bulletESolid;
+        bl0.radii = bulletRadiiPtr; bl0.nBins = bulletNBins;
+        fsPtr().initImpermeable(bl0, bulletV);
+        // smallest cell along the bullet's path: the bullet may move at most half of it per step
+        const scalar rPath = 1.2*max(bulletRadiiHost);
+        std::vector<Foam::vec3> hC(mesh.nCells());
+        std::vector<scalar> hV(mesh.nCells());
+        cudaMemcpy(hC.data(), cellC.getField().data(), mesh.nCells()*sizeof(Foam::vec3), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hV.data(), mesh.V().getField().data(), mesh.nCells()*sizeof(scalar), cudaMemcpyDeviceToHost);
+        scalar hmin = GREAT;
+        for (label c = 0; c < mesh.nCells(); ++c)
+        {
+            if (hC[c].x*hC[c].x + hC[c].y*hC[c].y < rPath*rPath)
+            {
+                hmin = min(hmin, Foam::cbrt(hV[c]));
+            }
+        }
+        hPath = (hmin < GREAT) ? hmin : 0;
+        zDomainMin = mesh.bounds().min().z();
+        Info<< "bulletMode impermeable: covered cells hold their content, fluid|solid faces are"
+            << " moving walls (exact wall pressure); smallest cell on the path " << hPath
+            << " m -> dt <= " << (hPath > 0 ? 0.5*hPath/Foam::mag(bulletV) : 0) << " s while the bullet"
+            << " is in the domain" << endl;
+    }
+    else if (useFused && bulletActive)
+    {
+        Info<< "bulletMode porous (legacy enforcement: u = v_bullet, e >= eSolid in the slug)" << endl;
+    }
     volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
     volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
 
@@ -165,6 +213,19 @@ int main(int argc, char *argv[])
             Info<< "Mean and max Courant Numbers = " << meanCoNum << " " << CoNum << endl;
             #include "readTimeControls.H"
             #include "setDeltaT.H"
+            if (impermeable && hPath > 0
+             && (bulletZ0 + bulletV*runTime.value() + bulletLength) > zDomainMin)
+            {
+                const scalar dtB = 0.5*hPath/Foam::mag(bulletV);
+                if (runTime.deltaTValue() > dtB)
+                {
+                    runTime.setDeltaT(dtB);
+                    if (bulletDtCapped++ == 0)
+                    {
+                        Info<< "    dt capped by the bullet half-cell rule (" << dtB << " s)" << endl;
+                    }
+                }
+            }
 
             runTime++;
             Info<< "Time = " << runTime.timeName() << nl << endl;
@@ -205,12 +266,23 @@ int main(int argc, char *argv[])
             {
                 budgetPtr().reduce
                 (
-                    fs.nBF_, fs.phiB_, fs.phiUpB_, fs.phiEpB_, runTime.deltaTValue(), denseBudget
+                    fs.nBF_, fs.phiB_, fs.phiUpB_, fs.phiEpB_, runTime.deltaTValue(), denseBudget,
+                    impermeable ? fs.wallRates() : nullptr
                 );
             }
 
             NVMARK("S5_boundaryValues");
             fs.boundaryValues(mesh, rho, rhoU, rhoE, U, e, Tw, psiw, p);
+            if (debugBoundary)
+            {
+                label fc = -1;
+                const unsigned long long nb = fs.checkBoundary(mesh, rho, psiw, Tw, p, e, fc);
+                if (nb)
+                {
+                    Info<< "    debugBoundary: " << scalar(nb) << " patch faces with bad rho/psi/T/p/e;"
+                        << " first face cell " << fc << endl;
+                }
+            }
 
             if (bulletActive && runTime.outputTime())
             {
@@ -487,6 +559,29 @@ int main(int argc, char *argv[])
         fProbes.sample(runTime.value());
         fGuard.endStep();
         Info<< "    "; fGuard.report(Info); Info<< endl;
+        if (fGuard.nonFinite() && nonFinitePolicy == "fail")
+        {
+            fProbes.flush();
+            if (fGuard.firstBadCell() >= 0)
+            {
+                Foam::vec3 xb;
+                cudaMemcpy(&xb, reinterpret_cast<const Foam::vec3*>(cellC.getField().data())
+                    + fGuard.firstBadCell(), sizeof(xb), cudaMemcpyDeviceToHost);
+                Info<< "first non-finite cell " << fGuard.firstBadCell() << " at ("
+                    << xb.x << " " << xb.y << " " << xb.z << ")" << endl;
+            }
+            if (runTime.controlDict().lookupOrDefault<Switch>("dumpOnFailure", false))
+            {
+                Info<< "dumpOnFailure: writing the failing state at t = " << runTime.timeName() << endl;
+                runTime.writeNow();
+            }
+            FatalErrorIn(args.executable())
+                << "non-finite rho or e in " << scalar(fGuard.nonFinite())
+                << " cells at t = " << runTime.timeName()
+                << " (nonFinitePolicy fail). The legacy floors silently turned"
+                << " these into floor values; refusing to continue."
+                << exit(FatalError);
+        }
         if (budgetPtr.valid() && doBudgetCheck(budgetPtr()))
         {
             Info<< "    "; budgetPtr().report(Info); Info<< endl;
@@ -500,16 +595,6 @@ int main(int argc, char *argv[])
                     << ": the update created or destroyed mass, momentum or energy"
                     << exit(FatalError);
             }
-        }
-        if (fGuard.nonFinite() && nonFinitePolicy == "fail")
-        {
-            fProbes.flush();
-            FatalErrorIn(args.executable())
-                << "non-finite rho or e in " << scalar(fGuard.nonFinite())
-                << " cells at t = " << runTime.timeName()
-                << " (nonFinitePolicy fail). The legacy floors silently turned"
-                << " these into floor values; refusing to continue."
-                << exit(FatalError);
         }
         if (scalar(fGuard.floorHits()) > floorFailFraction*mesh.nCells())
         {
@@ -527,6 +612,11 @@ int main(int argc, char *argv[])
     if (nvOpen_) nvtxRangePop();
     fGuard.summary(Info, mesh.nCells());
     if (budgetPtr.valid()) budgetPtr().summary(Info);
+    if (impermeable)
+    {
+        Info<< "impermeable bullet: dt capped by the half-cell rule on " << bulletDtCapped
+            << " steps" << endl;
+    }
     fProbes.flush();
     {
         unsigned long long h = 0, m = 0, b = 0;

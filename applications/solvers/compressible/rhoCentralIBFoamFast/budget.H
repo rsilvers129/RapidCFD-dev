@@ -35,8 +35,12 @@ namespace Foam
 //  0 dM   1-3 dP   4 dE   5 M   6 E   7 |P|
 #define NBQ 8
 // RARE quantities accumulated by atomics EVERY step (only floored / bullet cells contribute)
-//  0 floor mass   1-3 bullet dP   4 bullet dE   5 energy added by the e floor (rhoE rebuilt)
-#define NRARE 6
+//  0 floor mass   1-3 bullet enforcement dP   4 bullet enforcement dE (porous bullet)
+//  5 energy added by the e floor (rhoE rebuilt)   6 cells covered   7 cells uncovered
+//  8-10 impermeable-bullet wall momentum rate INTO the gas   11 wall energy rate (power) into the gas
+//  12 covered cells with no fluid neighbour (content held)   13 uncovered cells with no donor
+//  14 transfer-list overflow (must stay 0)
+#define NRARE 15
 // boundary-flux quantities: 0 phi  1-3 phiUp  4 phiEp
 #define NBB 5
 
@@ -127,7 +131,8 @@ public:
     scalar tolerance_;
     label interval_;
     // running totals (every step)
-    double floorMass_, floorEnergy_, bulletE_, outMass_, outEnergy_;
+    double floorMass_, floorEnergy_, bulletE_, outMass_, outEnergy_, covered_, uncovered_;
+    double held_, noDonor_, overflow_;
     double worstM_, worstP_, worstE_;
     label steps_, denseSteps_;
     // last dense check: per-step residuals and cumulative-identity drifts
@@ -142,6 +147,7 @@ public:
         tolerance_(runTime.controlDict().lookupOrDefault<scalar>("budgetTolerance", 1e-9)),
         interval_(runTime.controlDict().lookupOrDefault<label>("budgetInterval", 10)),
         floorMass_(0), floorEnergy_(0), bulletE_(0), outMass_(0), outEnergy_(0),
+        covered_(0), uncovered_(0), held_(0), noDonor_(0), overflow_(0),
         worstM_(0), worstP_(0), worstE_(0), steps_(0), denseSteps_(0),
         relM_(0), relP_(0), relE_(0), driftM_(0), driftP_(0), driftE_(0)
     {
@@ -177,8 +183,13 @@ public:
 
     //- after the update: sum the boundary fluxes it used; on dense steps reduce the cells
     void reduce(const label nBF, const scalar* phiB, const vec3* phiUpB, const scalar* phiEpB,
-                const scalar dt, const bool denseStep)
+                const scalar dt, const bool denseStep, const double* wallRates = nullptr)
     {
+        if (wallRates)
+        {
+            cudaMemcpyAsync(dOut_ + NBQ + NBB + 8, wallRates, 4*sizeof(double),
+                            cudaMemcpyDeviceToDevice);
+        }
         if (nBF > 0)
         {
             boundaryFluxSumKernel<256><<<nBlocksB_, 256>>>(nBF, phiB, phiUpB, phiEpB, dPartB_);
@@ -196,7 +207,8 @@ public:
     bool ok() const
     {
         const double t = tolerance_;
-        return relM_ <= t && relP_ <= t && relE_ <= t && driftM_ <= t && driftP_ <= t && driftE_ <= t;
+        return relM_ <= t && relP_ <= t && relE_ <= t && driftM_ <= t && driftP_ <= t && driftE_ <= t
+            && overflow_ == 0;
     }
 
     //- read back and accumulate; on dense steps check. Returns ok().
@@ -210,8 +222,17 @@ public:
         const double* r = h_ + NBQ + NBB;
         const double dt = dt_;
         floorMass_ += r[0];
-        for (int k = 0; k < 3; ++k) { bulletP_[k] += r[1 + k]; outP_[k] += dt*b[1 + k]; }
-        bulletE_ += r[4];
+        for (int k = 0; k < 3; ++k)
+        {
+            bulletP_[k] += r[1 + k] + dt*r[8 + k];
+            outP_[k] += dt*b[1 + k];
+        }
+        bulletE_ += r[4] + dt*r[11];
+        covered_ += r[6];
+        uncovered_ += r[7];
+        held_ += r[12];
+        noDonor_ += r[13];
+        overflow_ += r[14];
         floorEnergy_ += r[5];
         outMass_ += dt*b[0];
         outEnergy_ += dt*b[4];
@@ -228,10 +249,10 @@ public:
             for (int k = 0; k < 3; ++k) P0_[k] = 0;   // momentum totals not stored: checked per step
         }
         const double rM = q[0] + dt*b[0] - r[0];
-        const double rPx = q[1] + dt*b[1] - r[1];
-        const double rPy = q[2] + dt*b[2] - r[2];
-        const double rPz = q[3] + dt*b[3] - r[3];
-        const double rE = q[4] + dt*b[4] - r[4] - r[5];
+        const double rPx = q[1] + dt*b[1] - r[1] - dt*r[8];
+        const double rPy = q[2] + dt*b[2] - r[2] - dt*r[9];
+        const double rPz = q[3] + dt*b[3] - r[3] - dt*r[10];
+        const double rE = q[4] + dt*b[4] - r[4] - r[5] - dt*r[11];
         const double mScale = (M > 0 ? M : 1);
         const double eScale = (std::fabs(E) > 0 ? std::fabs(E) : 1);
         const double pScale = (Pmag > M ? Pmag : mScale);
@@ -257,7 +278,9 @@ public:
             << "; since start mass " << driftM_ << " energy " << driftE_
             << " | M " << h_[5] << " kg; totals: floor mass +" << floorMass_
             << " kg, floor energy +" << floorEnergy_ << " J, bullet dE " << bulletE_
-            << " J, out mass " << outMass_ << " kg";
+            << " J (this step: wall power " << h_[NBQ + NBB + 11] << " W, Fz on gas "
+            << h_[NBQ + NBB + 10] << " N, covered " << h_[NBQ + NBB + 6] << " uncovered "
+            << h_[NBQ + NBB + 7] << "), out mass " << outMass_ << " kg";
     }
 
     void summary(Ostream& os) const
@@ -268,8 +291,11 @@ public:
             << "    mass: initial " << M0_ << " kg, final " << h_[5] << " kg, out through boundaries "
             << outMass_ << " kg, CREATED BY THE DENSITY FLOOR " << floorMass_ << " kg" << nl
             << "    energy: initial " << E0_ << " J, out through boundaries " << outEnergy_
-            << " J, changed by the bullet enforcement " << bulletE_
+            << " J, changed by the bullet (enforcement or wall work) " << bulletE_
             << " J, ADDED BY THE ENERGY FLOOR " << floorEnergy_ << " J" << nl
+            << "    impermeable bullet: " << covered_ << " cells covered, " << uncovered_
+            << " uncovered; " << held_ << " covered with no fluid neighbour (content held), "
+            << noDonor_ << " uncovered with no donor, list overflow " << overflow_ << nl
             << "    momentum: changed by the bullet enforcement (" << bulletP_[0] << " "
             << bulletP_[1] << " " << bulletP_[2] << ") N.s, out through boundaries ("
             << outP_[0] << " " << outP_[1] << " " << outP_[2] << ") N.s" << endl;
