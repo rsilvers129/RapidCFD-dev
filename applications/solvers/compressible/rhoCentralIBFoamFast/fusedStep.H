@@ -197,6 +197,121 @@ __global__ void fluxCourantKernel
     }
 }
 
+// EXPERIMENT (fluxArith float): identical loads/stores, arithmetic in FP32 - measures whether
+// the FP64 kernel is compute-bound. Not for production results.
+__global__ void fluxCourantKernelArithF32
+(
+    const scalar* __restrict__ rhoCell,
+    const vec3*   __restrict__ rhoUCell,
+    const scalar* __restrict__ eCell,
+    const scalar* __restrict__ psiCell,
+    const scalar* __restrict__ cCell,
+    const label*  __restrict__ own,
+    const label*  __restrict__ nei,
+    const vec3*   __restrict__ Sf,
+    const scalar* __restrict__ magSfArr,
+    const scalar* __restrict__ deltaCoeffs,
+    const scalar* __restrict__ dcOverMagSf,
+    scalar* __restrict__ phiOut,
+    vec3*   __restrict__ phiUpOut,
+    scalar* __restrict__ phiEpOut,
+    scalar* __restrict__ amaxSfOut,
+    const label nFaces,
+    const int isTadmor,
+    const int doCourant,
+    unsigned long long* __restrict__ maxRate,
+    double* __restrict__ sumAdc
+)
+{
+    const label face = blockIdx.x*blockDim.x + threadIdx.x;
+    double rate = 0, adc = 0;
+    if (face < nFaces)
+    {
+        const label o = own[face];
+        const label n = nei[face];
+        const float rho_p = rhoCell[o];
+        const float rho_n = rhoCell[n];
+        const vec3 rhoU_pd = rhoUCell[o]; const float rUx_p = rhoU_pd.x, rUy_p = rhoU_pd.y, rUz_p = rhoU_pd.z;
+        const vec3 rhoU_nd = rhoUCell[n]; const float rUx_n = rhoU_nd.x, rUy_n = rhoU_nd.y, rUz_n = rhoU_nd.z;
+        const float e_p = eCell[o];
+        const float e_n = eCell[n];
+        const float psi_p = psiCell[o];
+        const float psi_n = psiCell[n];
+        const float c_o = cCell[o];
+        const float c_n_val = cCell[n];
+        const float rPsi_p = float(1.0)/psi_p;
+        const float rPsi_n = float(1.0)/psi_n;
+        const float invRho_p = float(1.0)/rho_p;
+        const float invRho_n = float(1.0)/rho_n;
+        const float Ux_p = rUx_p*invRho_p;
+        const float Uy_p = rUy_p*invRho_p;
+        const float Uz_p = rUz_p*invRho_p;
+        const float Ux_n = rUx_n*invRho_n;
+        const float Uy_n = rUy_n*invRho_n;
+        const float Uz_n = rUz_n*invRho_n;
+        const float p_p = rho_p*rPsi_p;
+        const float p_n = rho_n*rPsi_n;
+        const vec3 sfd = Sf[face]; const float sfx = sfd.x, sfy = sfd.y, sfz = sfd.z;
+        const float mSf = magSfArr[face];
+        const float phiv_p = Ux_p*sfx + Uy_p*sfy + Uz_p*sfz;
+        const float phiv_n = Ux_n*sfx + Uy_n*sfy + Uz_n*sfz;
+        const float cSf_p = c_o*mSf;
+        const float cSf_n = c_n_val*mSf;
+        float ap = fmaxf(fmaxf(phiv_p + cSf_p, phiv_n + cSf_n), float(0.0));
+        float am = fminf(fminf(phiv_p - cSf_p, phiv_n - cSf_n), float(0.0));
+        float a_pos, a_neg, aSf_val;
+        if (isTadmor)
+        {
+            float amaxSfLocal = fmaxf(ap, -am);
+            aSf_val = float(-0.5)*amaxSfLocal;
+            a_pos = float(0.5);
+            a_neg = float(0.5);
+        }
+        else
+        {
+            const float denom = ap - am;
+            a_pos = (denom > float(1e-30)) ? (ap/denom) : float(0.5);
+            aSf_val = am*a_pos;
+            a_neg = float(1.0) - a_pos;
+        }
+        const float aphiv_p = a_pos*phiv_p - aSf_val;
+        const float aphiv_n = a_neg*phiv_n + aSf_val;
+        const float amaxSfVal = fmaxf(fabsf(aphiv_p), fabsf(aphiv_n));
+        phiOut[face] = aphiv_p*rho_p + aphiv_n*rho_n;
+        const float pFace = a_pos*p_p + a_neg*p_n;
+        float pux, puy, puz;
+        pux = aphiv_p*rUx_p + aphiv_n*rUx_n + pFace*sfx;
+        puy = aphiv_p*rUy_p + aphiv_n*rUy_n + pFace*sfy;
+        puz = aphiv_p*rUz_p + aphiv_n*rUz_n + pFace*sfz;
+        { vec3 w; w.x = pux; w.y = puy; w.z = puz; phiUpOut[face] = w; }
+        const float magSqU_p = Ux_p*Ux_p + Uy_p*Uy_p + Uz_p*Uz_p;
+        const float magSqU_n = Ux_n*Ux_n + Uy_n*Uy_n + Uz_n*Uz_n;
+        phiEpOut[face] = aphiv_p*(rho_p*(e_p + float(0.5)*magSqU_p) + p_p)
+                       + aphiv_n*(rho_n*(e_n + float(0.5)*magSqU_n) + p_n)
+                       + aSf_val*(p_p - p_n);
+        amaxSfOut[face] = amaxSfVal;
+        if (doCourant)
+        {
+            rate = double(amaxSfVal)*dcOverMagSf[face];
+            adc = deltaCoeffs[face]*double(amaxSfVal);
+        }
+    }
+    if (doCourant)
+    {
+        // warp reduction (all lanes participate; inactive faces contribute 0)
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            rate = fmax(rate, __shfl_down_sync(0xffffffff, rate, off));
+            adc += __shfl_down_sync(0xffffffff, adc, off);
+        }
+        if ((threadIdx.x & 31) == 0)
+        {
+            atomicMaxNonNeg(maxRate, rate);
+            atomicAdd(sumAdc, adc);
+        }
+    }
+}
+
 // per-cell sound speed (initialisation; the update writes it every step afterwards)
 __global__ void soundSpeedKernel
 (
@@ -379,7 +494,8 @@ __global__ void fusedUpdateKernel
     const scalar R,
     unsigned long long* __restrict__ counts,   // rho(below,nonfinite), e(below,nonfinite)
     const bulletArgs bl,
-    double* __restrict__ budgetPart            // [gridDim.x][NBQ] (budget.H), BUDGET only
+    double* __restrict__ budgetPart,           // [gridDim.x][NBQ] (budget.H), BUDGET only
+    double* __restrict__ rare                  // [NRARE] every step: floor mass, bullet dP, dE
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -425,7 +541,7 @@ __global__ void fusedUpdateKernel
         else if (r < rhoMin)
         {
             atomicAdd(&counts[0], 1ULL);
-            if (BUDGET) bq[1] = (rhoMin - r)*Vc;
+            if (rare) atomicAdd(&rare[0], (rhoMin - r)*Vc);
             r = rhoMin;
         }
 
@@ -434,12 +550,21 @@ __global__ void fusedUpdateKernel
         ru.x -= dtV*sUx; ru.y -= dtV*sUy; ru.z -= dtV*sUz;
         vec3 u; u.x = ru.x/r; u.y = ru.y/r; u.z = ru.z/r;
 
-        // --- total energy, internal energy + counted floor (interior rhoE is NOT
-        //     rebuilt from the floored e - legacy behaviour)
+        // --- total energy, internal energy + counted floor. A floored e REBUILDS rhoE
+        //     (Fable round 4): the legacy solvers left rhoE alone, so the next flux - built from
+        //     e - exported energy the cell did not hold; invisible to a budget that sums rhoE.
+        //     The energy the floor adds is booked (rare[5]).
         scalar rE = rE0 - dtV*sE;
-        scalar ei = rE/r - scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z);
-        if (!isfinite(ei)) { atomicAdd(&counts[3], 1ULL); ei = eMin; }
-        else if (ei < eMin) { atomicAdd(&counts[2], 1ULL); ei = eMin; }
+        const scalar ke = scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z);
+        scalar ei = rE/r - ke;
+        if (!isfinite(ei) || ei < eMin)
+        {
+            atomicAdd(&counts[isfinite(ei) ? 2 : 3], 1ULL);
+            ei = eMin;
+            const scalar rEf = r*(ei + ke);
+            if (rare && isfinite(rE)) atomicAdd(&rare[5], (rEf - rE)*Vc);
+            rE = rEf;
+        }
 
         const scalar psiOld = psi[c];
 
@@ -461,19 +586,20 @@ __global__ void fusedUpdateKernel
             }
             if (inside)
             {
-                if (BUDGET)
-                {
-                    bq[5] = -ru.x*Vc; bq[6] = -ru.y*Vc; bq[7] = -ru.z*Vc; bq[9] = -rE*Vc;
-                }
+                const vec3 ruPre = ru;
+                const scalar rEPre = rE;
                 // rho already >= rhoMin
                 ei = (ei > bl.eSolid) ? ei : bl.eSolid;
                 u.x = scalar(0); u.y = scalar(0); u.z = bl.vBullet;
                 ru.x = scalar(0); ru.y = scalar(0); ru.z = r*bl.vBullet;
                 rE = r*(ei + scalar(0.5)*bl.vBullet*bl.vBullet);
                 bl.solidMask[c] = scalar(1);
-                if (BUDGET)
+                if (rare)
                 {
-                    bq[5] += ru.x*Vc; bq[6] += ru.y*Vc; bq[7] += ru.z*Vc; bq[9] += rE*Vc;
+                    atomicAdd(&rare[1], (ru.x - ruPre.x)*Vc);
+                    atomicAdd(&rare[2], (ru.y - ruPre.y)*Vc);
+                    atomicAdd(&rare[3], (ru.z - ruPre.z)*Vc);
+                    atomicAdd(&rare[4], (rE - rEPre)*Vc);
                 }
             }
             else
@@ -497,10 +623,10 @@ __global__ void fusedUpdateKernel
         if (BUDGET)
         {
             bq[0] = (r - rho0)*Vc;
-            bq[2] = (ru.x - ru0.x)*Vc; bq[3] = (ru.y - ru0.y)*Vc; bq[4] = (ru.z - ru0.z)*Vc;
-            bq[8] = (rE - rE0)*Vc;
-            bq[10] = r*Vc; bq[11] = rE*Vc;
-            bq[12] = sqrt(ru.x*ru.x + ru.y*ru.y + ru.z*ru.z)*Vc;
+            bq[1] = (ru.x - ru0.x)*Vc; bq[2] = (ru.y - ru0.y)*Vc; bq[3] = (ru.z - ru0.z)*Vc;
+            bq[4] = (rE - rE0)*Vc;
+            bq[5] = r*Vc; bq[6] = rE*Vc;
+            bq[7] = sqrt(ru.x*ru.x + ru.y*ru.y + ru.z*ru.z)*Vc;
         }
 
     }   // c < nCells
@@ -580,6 +706,7 @@ public:
     scalar* dcOverMagSf_;              // device, nIF
     scalar* halfInvV_;                 // device, nCells
     double sumMagSfInt_, sumV_;        // host constants for the mean Courant
+    bool arithF32_;                    // EXPERIMENT: flux arithmetic in FP32 (fluxArith float)
 
     fusedStep(const fvMesh& mesh, const psiThermo& thermo)
     :
@@ -591,7 +718,8 @@ public:
         dMax_(nullptr), dSums_(nullptr),
         Cv_(0), R_(0), gamma_(0),
         c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
-        sumMagSfInt_(0), sumV_(0)
+        sumMagSfInt_(0), sumV_(0),
+        arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float")
     {
         // --- boundary CSR: cell -> concatenated boundary-face indices
         const label nP = mesh.boundary().size();
@@ -667,6 +795,7 @@ public:
             for (label i = 0; i < nIF_; ++i) sumMagSfInt_ += hm[i];
             for (label i = 0; i < nCells_; ++i) sumV_ += hv[i];
         }
+        if (arithF32_) Info<< "fusedStep: EXPERIMENT fluxArith float (FP32 flux arithmetic)" << endl;
         Info<< "fusedStep: " << nCells_ << " cells, " << nIF_ << " internal faces, "
             << nBF_ << " boundary faces; Cp " << cp << " Cv " << cv << " R " << R_
             << " gamma " << gamma_ << endl;
@@ -726,7 +855,7 @@ public:
             cudaMemset(dSums_, 0, 2*sizeof(double));
         }
         const int bs = 256;
-        fluxCourantKernel<<<(nIF_ + bs - 1)/bs, bs>>>
+        (arithF32_ ? fluxCourantKernelArithF32 : fluxCourantKernel)<<<(nIF_ + bs - 1)/bs, bs>>>
         (
             rho.getField().data(),
             reinterpret_cast<const vec3*>(rhoU.getField().data()),
@@ -814,7 +943,8 @@ public:
         const scalar rhoMin, const scalar eMin,
         unsigned long long* counts,
         const bool bulletOn, const bool pFromNewPsi, const bulletArgs& bl,
-        double* budgetPart = nullptr
+        double* budgetPart = nullptr,
+        double* rare = nullptr
     )
     {
         const int bs = 256;      // budgetBlockStore<256> assumes this
@@ -835,7 +965,7 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare
         if (budgetPart)
         {
             if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true,  true><<<gs, bs>>>(FU_ARGS);

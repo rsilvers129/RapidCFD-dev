@@ -129,6 +129,7 @@ int main(int argc, char *argv[])
         budgetPtr.reset(new Foam::conservationBudget(mesh.nCells(), fsPtr().nBF_, runTime));
     }
     Foam::fastProbes fProbes(mesh, runTime);
+    label budgetStep = 0;
     volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
     volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
 
@@ -178,8 +179,9 @@ int main(int argc, char *argv[])
             U.internalField(); e.internalField(); Tw.internalField();
             psiw.internalField(); p.internalField();
 
-            const bool doBudget =
-                budgetPtr.valid() && budgetPtr().due(runTime.timeIndex());
+            const bool doBudget = budgetPtr.valid();
+            const bool denseBudget = doBudget && budgetPtr().dense(++budgetStep);
+            if (doBudget) budgetPtr().beginStep();
             NVMARK("S4_update");
             Foam::bulletArgs bl;
             bl.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
@@ -196,11 +198,15 @@ int main(int argc, char *argv[])
                 rho, rhoU, rhoE, U, e, Tw, psiw, p,
                 rhoMin.value(), eMin.value(), fGuard.deviceCounts(),
                 bulletActive, (bulletActive || pFromUpdatedPsi), bl,
-                doBudget ? budgetPtr().updatePartials() : nullptr
+                denseBudget ? budgetPtr().updatePartials() : nullptr,
+                doBudget ? budgetPtr().rare() : nullptr
             );
             if (doBudget)
             {
-                budgetPtr().reduce(fs.nBF_, fs.phiB_, fs.phiUpB_, fs.phiEpB_, runTime.deltaTValue());
+                budgetPtr().reduce
+                (
+                    fs.nBF_, fs.phiB_, fs.phiUpB_, fs.phiEpB_, runTime.deltaTValue(), denseBudget
+                );
             }
 
             NVMARK("S5_boundaryValues");

@@ -5,7 +5,7 @@
 set -e
 P=/mnt/RAID/chaos/RapidCFD-perf
 A=$P/applications/solvers/compressible/rhoCentralIBFoamFast
-export RCPERF_BIN=$P/perfbin
+export RCPERF_BIN=${RCPERF_BIN:-$P/perfbin}   # override to build a test binary elsewhere
 mkdir -p $RCPERF_BIN/lib
 g++ -O2 -shared -fPIC -I/usr/local/cuda-12.8/include -o $RCPERF_BIN/lib/librcperfpool.so \
     $A/poolAlloc/poolAlloc.cpp -ldl
