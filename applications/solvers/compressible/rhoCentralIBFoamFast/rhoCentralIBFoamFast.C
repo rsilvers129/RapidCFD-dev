@@ -126,6 +126,36 @@ int main(int argc, char *argv[])
     }
     volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
     volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
+
+    // --- Noble-Abel covolume (propellant-gas runs): the FUSED step's equation of state becomes
+    //     p = rho R T/(1 - b rho) with e = Cv T. RapidCFD's own thermo stays perfectGas and is not used
+    //     for rho/psi/p after this point (the fused path never calls thermo.correct()).
+    const scalar covolume
+    (
+        runTime.controlDict().lookupOrDefault<scalar>("covolume", 0.0)
+    );
+    if (covolume > 0)
+    {
+        if (!useFused)
+        {
+            FatalErrorIn(args.executable())
+                << "covolume needs the fused step (fusedUpdate, inviscid)" << exit(FatalError);
+        }
+        if (runTime.controlDict().lookupOrDefault<Switch>("customBC", false))
+        {
+            FatalErrorIn(args.executable())
+                << "covolume with customBC is not implemented" << exit(FatalError);
+        }
+        if (runTime.controlDict().lookupOrDefault<word>("fluxArith", "double") != "double")
+        {
+            FatalErrorIn(args.executable())
+                << "covolume with fluxArith float is not implemented" << exit(FatalError);
+        }
+        fsPtr().initCovolume(mesh, covolume, rho, rhoU, rhoE, U, e, Tw, psiw, p);
+        Info<< "Noble-Abel covolume b = " << covolume << " m3/kg: p = rho R T/(1 - b rho), e = Cv T,"
+            << " c = sqrt(gamma R T)/(1 - b rho); rho rebuilt from p and T (" << fvc::domainIntegrate(rho).value()
+            << " kg in the domain); p from the updated state every step" << endl;
+    }
     const Switch debugBoundary
     (
         runTime.controlDict().lookupOrDefault<Switch>("debugBoundary", false)
@@ -295,7 +325,7 @@ int main(int argc, char *argv[])
                 mesh, phi, phiUpF, phiEpF, runTime.deltaTValue(),
                 rho, rhoU, rhoE, U, e, Tw, psiw, p,
                 rhoMin.value(), eMin.value(), fGuard.deviceCounts(),
-                bulletActive, (bulletActive || pFromUpdatedPsi), bl,
+                bulletActive, (bulletActive || pFromUpdatedPsi || covolume > 0), bl,
                 denseBudget ? budgetPtr().updatePartials() : nullptr,
                 doBudget ? budgetPtr().rare() : nullptr,
                 denseBudget ? budgetPtr().sanity() : nullptr

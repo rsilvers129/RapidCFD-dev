@@ -110,6 +110,7 @@ __global__ void fluxCourantKernel
     const unsigned char* __restrict__ solid,   // IMPERM: 1 = inside the bullet at t^n
     const vec3 uWall,                          // IMPERM: bullet velocity
     const scalar gammaW,                       // IMPERM: ratio of specific heats
+    const scalar bCov,                         // IMPERM: Noble-Abel covolume b [m3/kg] (0 = perfect gas)
     double* __restrict__ wallRates             // IMPERM: [4] momentum xyz, energy INTO the gas per s
 )
 {
@@ -151,7 +152,9 @@ __global__ void fluxCourantKernel
                 const scalar cF = cCell[F];
                 const scalar dux = uxF - uWall.x, duy = uyF - uWall.y, duz = uzF - uWall.z;
                 const scalar un = sgn*(dux*sf.x + duy*sf.y + duz*sf.z)/mSf;   // into the wall
-                const scalar m = un/cF;
+                // Noble-Abel: the Hugoniot and the isentropes are the perfect-gas ones in v' = v - b,
+                // i.e. the same formulas with c' = c (1 - b rho); b = 0 gives c' = c exactly
+                const scalar m = un/(cF*(scalar(1) - bCov*rhoF));
                 scalar pw;
                 if (m >= scalar(0))
                 {
@@ -410,6 +413,30 @@ __global__ void soundSpeedKernel
     c[i] = sqrt(gamma*rPsi);            // legacy: sqrt(Cp/Cv*rPsi)
 }
 
+//- Noble-Abel start-up / restart: RapidCFD's perfectGas thermo built rho = p/(R T); rebuild the conserved
+//  state from the fields p, T, U and e = Cv T: rho = p/(R T + b p)
+__global__ void covolumeInitKernel
+(
+    const label n, const scalar* __restrict__ p, const scalar* __restrict__ T, const vec3* __restrict__ U,
+    const scalar* __restrict__ e, const scalar R, const scalar gamma, const scalar b,
+    scalar* __restrict__ rho, vec3* __restrict__ rhoU, scalar* __restrict__ rhoE,
+    scalar* __restrict__ psi, scalar* __restrict__ c
+)
+{
+    const label i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar pi = p[i], Ti = T[i];
+    const scalar r = pi/(R*Ti + b*pi);
+    const scalar f = scalar(1) - b*r;
+    const vec3 u = U[i];
+    rho[i] = r;
+    psi[i] = r/pi;
+    vec3 ru; ru.x = r*u.x; ru.y = r*u.y; ru.z = r*u.z;
+    rhoU[i] = ru;
+    rhoE[i] = r*(e[i] + scalar(0.5)*(u.x*u.x + u.y*u.y + u.z*u.z));
+    c[i] = sqrt(gamma*R*Ti)/f;
+}
+
 __global__ void dcOverMagSfKernel
 (
     const label n, const scalar* __restrict__ dc, const scalar* __restrict__ magSf,
@@ -591,10 +618,20 @@ struct transferArgs
     int cap;
 };
 
+//- Noble-Abel equation of state (controlDict covolume b > 0; fused step only):
+//    p = rho R T/(1 - b rho),  e = Cv T,  psi = rho/p = (1 - b rho)/(R T),  c = sqrt(gamma R T)/(1 - b rho).
+//  1 - b rho <= 0.05 (rho >= 950 kg/m3 at b = 1e-3) is outside the model: psi = NaN, so the non-finite check
+//  stops the run loudly at that cell instead of clamping.
+__device__ inline scalar covolumeNaN()
+{
+    return __longlong_as_double(0x7ff8000000000000LL);
+}
+
 struct primArgs
 {
     vec3* U; scalar* e; scalar* T; scalar* psi; scalar* p; scalar* cOut; scalar* rhoE;
     scalar gamma, eMin, Cv, R, vBullet, eSolid;
+    scalar bCov;               // Noble-Abel covolume (0 = perfect gas)
     double* rare; unsigned long long* counts;
     int eFloorSlot;            // rare[] slot for energy added by an e floor (5 in the update, 15 in transfers)
     scalar rhoMin;
@@ -634,6 +671,15 @@ __device__ inline void writePrimitives
         pa.rhoE[c] = rE;
     }
     const scalar Tc = ei/pa.Cv;
+    if (pa.bCov > scalar(0))
+    {
+        const scalar f = scalar(1) - pa.bCov*r;
+        const scalar psiNA = (f > scalar(0.05)) ? f/(pa.R*Tc) : covolumeNaN();
+        pa.U[c] = u; pa.e[c] = ei; pa.T[c] = Tc; pa.psi[c] = psiNA;
+        pa.cOut[c] = sqrt(pa.gamma*pa.R*Tc)/f;
+        pa.p[c] = r/psiNA;
+        return;
+    }
     const scalar psiNew = scalar(1)/(pa.R*Tc);
     pa.U[c] = u; pa.e[c] = ei; pa.T[c] = Tc; pa.psi[c] = psiNew;
     {
@@ -872,6 +918,7 @@ __global__ void fusedUpdateKernel
     const scalar eMin,
     const scalar Cv,
     const scalar R,
+    const scalar bCov,                         // Noble-Abel covolume (0 = perfect gas)
     unsigned long long* __restrict__ counts,   // rho(below,nonfinite), e(below,nonfinite)
     const bulletArgs bl,
     double* __restrict__ budgetPart,           // [gridDim.x][NBQ] (budget.H), BUDGET only
@@ -913,7 +960,7 @@ __global__ void fusedUpdateKernel
             }
             primArgs pa;
             pa.U = U; pa.e = e; pa.T = T; pa.psi = psi; pa.p = p; pa.cOut = cOut; pa.rhoE = rhoE;
-            pa.gamma = gamma; pa.eMin = eMin; pa.Cv = Cv; pa.R = R; pa.vBullet = bl.vBullet;
+            pa.gamma = gamma; pa.eMin = eMin; pa.Cv = Cv; pa.R = R; pa.bCov = bCov; pa.vBullet = bl.vBullet;
             pa.eSolid = bl.eSolid; pa.rare = rare; pa.counts = counts;
             pa.eFloorSlot = 5; pa.rhoMin = rhoMin;
             writePrimitives(c, rh, ruh, rEh, Vh, pa, false);
@@ -1048,15 +1095,28 @@ __global__ void fusedUpdateKernel
 
         // --- thermo (RapidCFD hConst + perfectGas + sensibleInternalEnergy: es = Cv*T)
         const scalar Tc = ei/Cv;
-        const scalar psiNew = scalar(1)/(R*Tc);
 
         rho[c] = r; rhoU[c] = ru; rhoE[c] = rE; U[c] = u; e[c] = ei;
-        T[c] = Tc; psi[c] = psiNew;
+        T[c] = Tc;
+        if (bCov > scalar(0))
         {
-            const scalar rPsi = scalar(1.0)/psiNew;
-            cOut[c] = sqrt(gamma*rPsi);      // legacy order: sqrt(Cp/Cv * (1/psi))
+            // Noble-Abel (see covolumeNaN): always from the new state (the solver forces P_FROM_NEW_PSI)
+            const scalar f = scalar(1) - bCov*r;
+            const scalar psiNA = (f > scalar(0.05)) ? f/(R*Tc) : covolumeNaN();
+            psi[c] = psiNA;
+            cOut[c] = sqrt(gamma*R*Tc)/f;
+            p[c] = r/psiNA;
         }
-        p[c] = P_FROM_NEW_PSI ? r/psiNew : r/psiOld;
+        else
+        {
+            const scalar psiNew = scalar(1)/(R*Tc);
+            psi[c] = psiNew;
+            {
+                const scalar rPsi = scalar(1.0)/psiNew;
+                cOut[c] = sqrt(gamma*rPsi);      // legacy order: sqrt(Cp/Cv * (1/psi))
+            }
+            p[c] = P_FROM_NEW_PSI ? r/psiNew : r/psiOld;
+        }
 
         if (BUDGET)
         {
@@ -1129,17 +1189,21 @@ __global__ void boundaryThermoKernel
 __global__ void boundaryDerivedKernel
 (
     const label n,
-    const scalar* __restrict__ psiB,
+    scalar* __restrict__ psiB,
     const scalar* __restrict__ pB,
     const vec3*   __restrict__ UB,
     const scalar* __restrict__ eB,
     scalar* __restrict__ rhoB,
     vec3*   __restrict__ rhoUB,
-    scalar* __restrict__ rhoEB
+    scalar* __restrict__ rhoEB,
+    const scalar* __restrict__ TB,
+    const scalar R,
+    const scalar bCov               // Noble-Abel: psi_b = 1/(R T_b + b p_b) once p_b is known
 )
 {
     const label i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (bCov > scalar(0)) psiB[i] = scalar(1)/(R*TB[i] + bCov*pB[i]);
     const scalar rb = psiB[i]*pB[i];
     const vec3 u = UB[i];
     rhoB[i] = rb;
@@ -1187,6 +1251,7 @@ public:
     unsigned long long* dMax_;         // device, 1
     double* dSums_;                    // device, 2
     scalar Cv_, R_, gamma_;
+    scalar bCov_;                      // Noble-Abel covolume [m3/kg] (controlDict covolume; 0 = perfect gas)
     scalar* c_;                        // device, nCells: sound speed (written by the update)
     scalar* dcOverMagSf_;              // device, nIF
     scalar* halfInvV_;                 // device, nCells
@@ -1208,7 +1273,7 @@ public:
         bStart_(nullptr), bFace_(nullptr),
         phiB_(nullptr), phiUpB_(nullptr), phiEpB_(nullptr),
         dMax_(nullptr), dSums_(nullptr),
-        Cv_(0), R_(0), gamma_(0),
+        Cv_(0), R_(0), gamma_(0), bCov_(0),
         c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
         sumMagSfInt_(0), sumV_(0),
         arithF32_(mesh.time().controlDict().lookupOrDefault<word>("fluxArith", "double") == "float"),
@@ -1371,7 +1436,7 @@ public:
         pa.U = reinterpret_cast<vec3*>(U.getField().data());
         pa.e = e.getField().data(); pa.T = T.getField().data(); pa.psi = psi.getField().data();
         pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
-        pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
+        pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_; pa.bCov = bCov_;
         pa.vBullet = vBullet; pa.eSolid = bl.eSolid; pa.rare = nullptr; pa.counts = nullptr;
         pa.eFloorSlot = 5; pa.rhoMin = 0;
         double* dRem = nullptr;
@@ -1516,7 +1581,7 @@ public:
                 reinterpret_cast<vec3*>(phiUp.getField().data()),
                 phiEp.getField().data(), amaxSf.getField().data(),
                 nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_,
-                solid_, uWall_, gamma_, wallRates_
+                solid_, uWall_, gamma_, bCov_, wallRates_
             );
         }
         else
@@ -1535,7 +1600,7 @@ public:
                 reinterpret_cast<vec3*>(phiUp.getField().data()),
                 phiEp.getField().data(), amaxSf.getField().data(),
                 nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_,
-                nullptr, uWall_, gamma_, nullptr
+                nullptr, uWall_, gamma_, bCov_, nullptr
             );
         }
     }
@@ -1635,7 +1700,7 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl, budgetPart, rare, solid_, ta_, \
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, bCov_, counts, bl, budgetPart, rare, solid_, ta_, \
             sanity
         const bool imp = imperm_ && bulletOn;
         if (budgetPart)
@@ -1664,7 +1729,7 @@ public:
             pa.U = reinterpret_cast<vec3*>(U.getField().data());
             pa.e = e.getField().data(); pa.T = T.getField().data(); pa.psi = psi.getField().data();
             pa.p = p.getField().data(); pa.cOut = c_; pa.rhoE = rhoE.getField().data();
-            pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_;
+            pa.gamma = gamma_; pa.eMin = eMin; pa.Cv = Cv_; pa.R = R_; pa.bCov = bCov_;
             pa.vBullet = vBullet_; pa.eSolid = eSolid_; pa.rare = rare; pa.counts = counts;
             pa.eFloorSlot = 15; pa.rhoMin = rhoMin;
             const label* oS = mesh.lduAddr().ownerStartAddr().data();
@@ -1686,6 +1751,29 @@ public:
             uncoverGatherKernel<<<lg, 256>>>(oS, nb, lS, lo, ow, mS, Vp, solid_, rp, rUp, rEp, ta_, pa);
             donorScaleKernel<<<lg, 256>>>(Vp, rp, rUp, rEp, ta_, pa);
         }
+    }
+
+    //- Noble-Abel covolume b (> 0): set it and rebuild rho, rhoU, rhoE, psi, c and the boundary values from
+    //  p, T, U, e (call once, after construction and before the bullet initialisation)
+    void initCovolume
+    (
+        const fvMesh& mesh, const scalar b,
+        volScalarField& rho, volVectorField& rhoU, volScalarField& rhoE,
+        volVectorField& U, volScalarField& e, volScalarField& T,
+        volScalarField& psi, volScalarField& p
+    )
+    {
+        bCov_ = b;
+        const int bs = 256;
+        covolumeInitKernel<<<(nCells_ + bs - 1)/bs, bs>>>
+        (
+            nCells_, p.getField().data(), T.getField().data(),
+            reinterpret_cast<const vec3*>(U.getField().data()), e.getField().data(),
+            R_, gamma_, b, rho.getField().data(),
+            reinterpret_cast<vec3*>(rhoU.getField().data()), rhoE.getField().data(),
+            psi.getField().data(), c_
+        );
+        boundaryValues(mesh, rho, rhoU, rhoE, U, e, T, psi, p);
     }
 
     //- 5. boundary values after the update
@@ -1734,7 +1822,8 @@ public:
                 e.boundaryField()[pi].data(),
                 rho.boundaryField()[pi].data(),
                 reinterpret_cast<vec3*>(rhoU.boundaryField()[pi].data()),
-                rhoE.boundaryField()[pi].data()
+                rhoE.boundaryField()[pi].data(),
+                T.boundaryField()[pi].data(), R_, bCov_
             );
         }
     }
