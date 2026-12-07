@@ -1753,6 +1753,13 @@ public:
         }
     }
 
+    //- prescribed bullet velocity for the moving-wall faces and the empty-cell state (accelerating bullet)
+    void setBulletVelocity(const scalar v)
+    {
+        uWall_.z = v;
+        vBullet_ = v;
+    }
+
     //- Noble-Abel covolume b (> 0): set it and rebuild rho, rhoU, rhoE, psi, c and the boundary values from
     //  p, T, U, e (call once, after construction and before the bullet initialisation)
     void initCovolume

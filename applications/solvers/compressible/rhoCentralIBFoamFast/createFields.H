@@ -148,6 +148,9 @@ scalar bulletV      = -890.0;    // z-velocity [m/s] (-z = downrange)
 scalar bulletLength = 0.02336;   // bullet length [m]
 scalar bulletRadius = 0.00278;   // bullet radius [m]  (5.56 mm / 2)
 scalar bulletESolid = 2.1e5;     // solid-interior internal-energy floor [J/kg]
+scalar bulletVEnd   = bulletV;   // prescribed-acceleration end velocity (= bulletV: constant velocity)
+scalar bulletTA     = 0;         // duration of the acceleration [s]
+scalar bulletA      = 0;         // z-acceleration [m/s2]
 
 if (bulletActive)
 {
@@ -164,15 +167,47 @@ if (bulletActive)
     bulletLength = bulletDict.lookupOrDefault<scalar>("length",   bulletLength);
     bulletRadius = bulletDict.lookupOrDefault<scalar>("radius",   bulletRadius);
     bulletESolid = bulletDict.lookupOrDefault<scalar>("eSolid",   bulletESolid);
+    // optional prescribed ACCELERATION (bullet started inside the bore): the velocity goes linearly from
+    // `velocity` to `velocityEnd`, reached when the base (nose + length) is at z = `baseEnd` (default the
+    // muzzle, 0); constant `velocityEnd` afterwards. Absent -> constant velocity (bit-identical to before).
+    bulletVEnd = bulletDict.lookupOrDefault<scalar>("velocityEnd", bulletV);
+    if (bulletVEnd != bulletV)
+    {
+        const scalar baseEnd = bulletDict.lookupOrDefault<scalar>("baseEnd", 0.0);
+        bulletTA = 2*(baseEnd - (bulletZ0 + bulletLength))/(bulletV + bulletVEnd);
+        if (!(bulletTA > 0))
+        {
+            FatalErrorIn("createFields")
+                << "bulletProperties: velocityEnd " << bulletVEnd << " cannot be reached at baseEnd " << baseEnd
+                << " from z0 " << bulletZ0 << " at velocity " << bulletV << exit(FatalError);
+        }
+        bulletA = (bulletVEnd - bulletV)/bulletTA;
+    }
 
     Info<< "Immersed-boundary bullet ACTIVE: z0=" << bulletZ0
         << " v=" << bulletV << " L=" << bulletLength
-        << " R=" << bulletRadius << nl << endl;
+        << " R=" << bulletRadius;
+    if (bulletA != 0)
+    {
+        Info<< "; ACCELERATING to v=" << bulletVEnd << " over " << bulletTA << " s (a=" << bulletA << " m/s2)";
+    }
+    Info<< nl << endl;
 }
 else
 {
     Info<< "No constant/bulletProperties -> static blast (no bullet)." << nl << endl;
 }
+// nose position and velocity at time t (constant velocity unless bulletProperties sets velocityEnd)
+auto bulletNoseAt = [&](const scalar t) -> scalar
+{
+    if (t < bulletTA) return bulletZ0 + bulletV*t + 0.5*bulletA*t*t;
+    return bulletZ0 + bulletV*bulletTA + 0.5*bulletA*bulletTA*bulletTA + bulletVEnd*(t - bulletTA);
+};
+auto bulletVelAt = [&](const scalar t) -> scalar
+{
+    return (t < bulletTA) ? bulletV + bulletA*t : bulletVEnd;
+};
+const scalar bulletVMax = Foam::max(Foam::mag(bulletV), Foam::mag(bulletVEnd));
 
 // --- real ogive radius profile R(s) from constant/bulletProfile (STL-derived) ---
 // s=0 nose .. s=L tail; captures the pointed nose (attached shock). Falls back to a

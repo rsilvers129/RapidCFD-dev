@@ -185,6 +185,11 @@ int main(int argc, char *argv[])
         runTime.controlDict().lookupOrDefault<word>("bulletMode", "porous")
     );
     const bool impermeable = useFused && bulletActive && bulletMode == "impermeable";
+    if (bulletA != 0 && !impermeable)
+    {
+        FatalErrorIn(args.executable())
+            << "bulletProperties velocityEnd (prescribed acceleration) needs bulletMode impermeable" << exit(FatalError);
+    }
     scalar hPath = 0, zDomainMin = 0;
     label bulletDtCapped = 0;
     if (impermeable)
@@ -192,13 +197,13 @@ int main(int argc, char *argv[])
         Foam::bulletArgs bl0;
         bl0.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
         bl0.solidMask = solidMask.getField().data();
-        bl0.zNose = bulletZ0 + bulletV*runTime.value();
-        bl0.length = bulletLength; bl0.vBullet = bulletV; bl0.eSolid = bulletESolid;
+        bl0.zNose = bulletNoseAt(runTime.value());
+        bl0.length = bulletLength; bl0.vBullet = bulletVelAt(runTime.value()); bl0.eSolid = bulletESolid;
         bl0.radii = bulletRadiiPtr; bl0.nBins = bulletNBins; bl0.noSolid = nullptr;
         double remM = 0, remE = 0;
         fsPtr().initImpermeable
         (
-            mesh, bl0, bulletV, rho, rhoU, rhoE, U, e, Tw, psiw, p, eMin.value(), remM, remE,
+            mesh, bl0, bulletVelAt(runTime.value()), rho, rhoU, rhoE, U, e, Tw, psiw, p, eMin.value(), remM, remE,
             !customBCon
         );
         if (customBCon)
@@ -236,7 +241,7 @@ int main(int argc, char *argv[])
         Info<< "bulletMode impermeable: a covered cell hands its content to its fluid neighbours, an"
             << " uncovered cell is filled from its neighbours (donor fractions); fluid|solid faces are"
             << " moving walls (exact wall pressure); smallest cell on the path " << hPath
-            << " m -> dt <= " << (hPath > 0 ? 0.5*hPath/Foam::mag(bulletV) : 0) << " s while the bullet"
+            << " m -> dt <= " << (hPath > 0 ? 0.5*hPath/bulletVMax : 0) << " s while the bullet"
             << " is in the domain" << endl;
     }
     else if (useFused && bulletActive)
@@ -258,6 +263,7 @@ int main(int argc, char *argv[])
             surfaceVectorField& phiUpF = phiUpP();
 
             NVMARK("S1_flux");
+            if (impermeable) fs.setBulletVelocity(bulletVelAt(runTime.value()));   // moving-wall velocity at t^n
             fs.flux
             (
                 mesh, rho, rhoU, e, psi, phi, phiUpF, phiEpF, amaxSfF,
@@ -277,9 +283,9 @@ int main(int argc, char *argv[])
             #include "readTimeControls.H"
             #include "setDeltaT.H"
             if (impermeable && hPath > 0
-             && (bulletZ0 + bulletV*runTime.value() + bulletLength) > zDomainMin)
+             && (bulletNoseAt(runTime.value()) + bulletLength) > zDomainMin)
             {
-                const scalar dtB = 0.5*hPath/Foam::mag(bulletV);
+                const scalar dtB = 0.5*hPath/bulletVMax;
                 if (runTime.deltaTValue() > dtB)
                 {
                     runTime.setDeltaT(dtB);
@@ -313,9 +319,9 @@ int main(int argc, char *argv[])
             Foam::bulletArgs bl;
             bl.C = reinterpret_cast<const Foam::vec3*>(cellC.getField().data());
             bl.solidMask = solidMask.getField().data();
-            bl.zNose = bulletZ0 + bulletV*runTime.value();
+            bl.zNose = bulletNoseAt(runTime.value());
             bl.length = bulletLength;
-            bl.vBullet = bulletV;
+            bl.vBullet = bulletVelAt(runTime.value());
             bl.eSolid = bulletESolid;
             bl.radii = bulletRadiiPtr;
             bl.nBins = bulletNBins;
