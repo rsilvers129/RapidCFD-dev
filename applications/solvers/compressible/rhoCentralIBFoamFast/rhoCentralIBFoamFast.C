@@ -123,6 +123,10 @@ int main(int argc, char *argv[])
             dimensionedVector("phiUp", dimDensity*dimVelocity*dimVolume/dimTime, vector::zero)
         ));
         Info<< "fusedUpdate on: courant " << (courantCellSum ? "cellSum" : "faceDelta") << endl;
+        // surface the silent fallback (AGENTS.md): the fused flux is FIRST ORDER (cell values, no reconstruction);
+        // fvSchemes interpolationSchemes reconstruct(rho/U/T) entries (e.g. vanLeer) are NOT used by it
+        Info<< "fusedUpdate: first-order Kurganov/Tadmor flux from cell values - fvSchemes reconstruct(...) entries"
+            << " are ignored by the fused step" << endl;
     }
     volScalarField& Tw = const_cast<volScalarField&>(thermo.T());
     volScalarField& psiw = const_cast<volScalarField&>(thermo.psi());
