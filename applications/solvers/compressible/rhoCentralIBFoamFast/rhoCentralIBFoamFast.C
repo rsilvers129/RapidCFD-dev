@@ -45,6 +45,7 @@ Description
 #include "budget.H"
 #include "fusedStep.H"
 #include "fastProbes.H"
+#include "customBC.H"
 extern "C" void rcperfPoolStats(unsigned long long*, unsigned long long*, unsigned long long*);
 #include <nvtx3/nvToolsExt.h>
 static bool nvOpen_ = false;
@@ -136,6 +137,16 @@ int main(int argc, char *argv[])
     }
     Foam::fastProbes fProbes(mesh, runTime);
     label budgetStep = 0;
+    autoPtr<Foam::customBC> cbcPtr;
+    if (useFused)
+    {
+        cbcPtr.reset(new Foam::customBC
+        (
+            mesh, p, U, thermo.T(),
+            runTime.controlDict().lookupOrDefault<Switch>("customBC", false)
+        ));
+    }
+    const bool customBCon = cbcPtr.valid() && cbcPtr().active_;
 
     // --- impermeable bullet (Fable round 4, step A; bulletMode impermeable). Default stays the
     //     legacy porous enforcement until the tube tests pass.
@@ -157,8 +168,14 @@ int main(int argc, char *argv[])
         double remM = 0, remE = 0;
         fsPtr().initImpermeable
         (
-            mesh, bl0, bulletV, rho, rhoU, rhoE, U, e, Tw, psiw, p, eMin.value(), remM, remE
+            mesh, bl0, bulletV, rho, rhoU, rhoE, U, e, Tw, psiw, p, eMin.value(), remM, remE,
+            !customBCon
         );
+        if (customBCon)
+        {
+            cbcPtr().evaluate(mesh, phi, 0, rho, rhoU, rhoE, U, e, Tw, psiw, p,
+                              fsPtr().Cv_, fsPtr().R_);
+        }
         Info<< "bulletMode impermeable: emptied the cells inside the bullet at t = " << runTime.timeName()
             << " (removed " << remM << " kg, " << remE << " J of gas the fields put there)" << endl;
         // smallest cell along the bullet's path: the bullet may move at most half of it per step
@@ -252,9 +269,12 @@ int main(int argc, char *argv[])
             // NEW values as old - silently removing the time derivative of the
             // waveTransmissive (advective) outlet. Touch the non-const accessors first, as the
             // legacy solve()/assignments did.
-            rho.internalField(); rhoU.internalField(); rhoE.internalField();
-            U.internalField(); e.internalField(); Tw.internalField();
-            psiw.internalField(); p.internalField();
+            if (!customBCon)
+            {
+                rho.internalField(); rhoU.internalField(); rhoE.internalField();
+                U.internalField(); e.internalField(); Tw.internalField();
+                psiw.internalField(); p.internalField();
+            }
 
             const bool doBudget = budgetPtr.valid();
             const bool denseBudget = doBudget && budgetPtr().dense(++budgetStep);
@@ -290,7 +310,15 @@ int main(int argc, char *argv[])
             }
 
             NVMARK("S5_boundaryValues");
-            fs.boundaryValues(mesh, rho, rhoU, rhoE, U, e, Tw, psiw, p);
+            if (customBCon)
+            {
+                cbcPtr().evaluate(mesh, phi, runTime.deltaTValue(), rho, rhoU, rhoE, U, e, Tw, psiw, p,
+                                  fs.Cv_, fs.R_);
+            }
+            else
+            {
+                fs.boundaryValues(mesh, rho, rhoU, rhoE, U, e, Tw, psiw, p);
+            }
             if (debugBoundary)
             {
                 label fc = -1;

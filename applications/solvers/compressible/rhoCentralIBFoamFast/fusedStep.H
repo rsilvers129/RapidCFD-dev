@@ -1322,7 +1322,8 @@ public:
         const fvMesh& mesh, const bulletArgs& bl, const scalar vBullet,
         volScalarField& rho, volVectorField& rhoU, volScalarField& rhoE,
         volVectorField& U, volScalarField& e, volScalarField& T, volScalarField& psi,
-        volScalarField& p, const scalar eMin, double& removedMass, double& removedEnergy
+        volScalarField& p, const scalar eMin, double& removedMass, double& removedEnergy,
+        const bool refreshBC = true
     )
     {
         imperm_ = true;
@@ -1389,8 +1390,9 @@ public:
         cudaMemcpy(h, dRem, sizeof(h), cudaMemcpyDeviceToHost);
         cudaFree(dRem);
         removedMass = h[0]; removedEnergy = h[1];
-        // boundary values of the emptied cells (wall BCs read p, T of the patch-internal cells)
-        boundaryValues(mesh, rho, rhoU, rhoE, U, e, T, psi, p);
+        // boundary values of the emptied cells (wall BCs read p, T of the patch-internal cells);
+        // with customBC the caller refreshes them (dt = 0) without the BC objects
+        if (refreshBC) boundaryValues(mesh, rho, rhoU, rhoE, U, e, T, psi, p);
     }
 
     const unsigned char* solidFlags() const { return imperm_ ? solid_ : nullptr; }
