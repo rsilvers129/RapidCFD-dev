@@ -77,6 +77,156 @@ __device__ inline double blockSum(double v)
     return sh[0];
 }
 
+
+// ---------------------------------------------------------------------------
+// 1. fused-path flux kernel: KT flux (same arithmetic as fusedKTFluxKernel, sound
+//    speed from the per-cell array written by the update) + faceDelta Courant
+//    reduction (max of amaxSf*deltaCoeffs/magSf via a precomputed per-face factor,
+//    and sum(amaxSf*deltaCoeffs) for the mean) - no separate Courant pass.
+// ---------------------------------------------------------------------------
+__global__ void fluxCourantKernel
+(
+    const scalar* __restrict__ rhoCell,
+    const vec3*   __restrict__ rhoUCell,
+    const scalar* __restrict__ eCell,
+    const scalar* __restrict__ psiCell,
+    const scalar* __restrict__ cCell,
+    const label*  __restrict__ own,
+    const label*  __restrict__ nei,
+    const vec3*   __restrict__ Sf,
+    const scalar* __restrict__ magSfArr,
+    const scalar* __restrict__ deltaCoeffs,
+    const scalar* __restrict__ dcOverMagSf,
+    scalar* __restrict__ phiOut,
+    vec3*   __restrict__ phiUpOut,
+    scalar* __restrict__ phiEpOut,
+    scalar* __restrict__ amaxSfOut,
+    const label nFaces,
+    const int isTadmor,
+    const int doCourant,
+    unsigned long long* __restrict__ maxRate,
+    double* __restrict__ sumAdc
+)
+{
+    const label face = blockIdx.x*blockDim.x + threadIdx.x;
+    double rate = 0, adc = 0;
+    if (face < nFaces)
+    {
+        const label o = own[face];
+        const label n = nei[face];
+        const scalar rho_p = rhoCell[o];
+        const scalar rho_n = rhoCell[n];
+        const vec3 rhoU_p = rhoUCell[o];
+        const vec3 rhoU_n = rhoUCell[n];
+        const scalar e_p = eCell[o];
+        const scalar e_n = eCell[n];
+        const scalar psi_p = psiCell[o];
+        const scalar psi_n = psiCell[n];
+        const scalar c_o = cCell[o];
+        const scalar c_n_val = cCell[n];
+        const scalar rPsi_p = scalar(1.0)/psi_p;
+        const scalar rPsi_n = scalar(1.0)/psi_n;
+        const scalar invRho_p = scalar(1.0)/rho_p;
+        const scalar invRho_n = scalar(1.0)/rho_n;
+        const scalar Ux_p = rhoU_p.x*invRho_p;
+        const scalar Uy_p = rhoU_p.y*invRho_p;
+        const scalar Uz_p = rhoU_p.z*invRho_p;
+        const scalar Ux_n = rhoU_n.x*invRho_n;
+        const scalar Uy_n = rhoU_n.y*invRho_n;
+        const scalar Uz_n = rhoU_n.z*invRho_n;
+        const scalar p_p = rho_p*rPsi_p;
+        const scalar p_n = rho_n*rPsi_n;
+        const vec3 sf = Sf[face];
+        const scalar mSf = magSfArr[face];
+        const scalar phiv_p = Ux_p*sf.x + Uy_p*sf.y + Uz_p*sf.z;
+        const scalar phiv_n = Ux_n*sf.x + Uy_n*sf.y + Uz_n*sf.z;
+        const scalar cSf_p = c_o*mSf;
+        const scalar cSf_n = c_n_val*mSf;
+        scalar ap = fmax(fmax(phiv_p + cSf_p, phiv_n + cSf_n), scalar(0.0));
+        scalar am = fmin(fmin(phiv_p - cSf_p, phiv_n - cSf_n), scalar(0.0));
+        scalar a_pos, a_neg, aSf_val;
+        if (isTadmor)
+        {
+            scalar amaxSfLocal = fmax(ap, -am);
+            aSf_val = scalar(-0.5)*amaxSfLocal;
+            a_pos = scalar(0.5);
+            a_neg = scalar(0.5);
+        }
+        else
+        {
+            const scalar denom = ap - am;
+            a_pos = (denom > scalar(1e-30)) ? (ap/denom) : scalar(0.5);
+            aSf_val = am*a_pos;
+            a_neg = scalar(1.0) - a_pos;
+        }
+        const scalar aphiv_p = a_pos*phiv_p - aSf_val;
+        const scalar aphiv_n = a_neg*phiv_n + aSf_val;
+        const scalar amaxSfVal = fmax(fabs(aphiv_p), fabs(aphiv_n));
+        phiOut[face] = aphiv_p*rho_p + aphiv_n*rho_n;
+        const scalar pFace = a_pos*p_p + a_neg*p_n;
+        vec3 phiUpVal;
+        phiUpVal.x = aphiv_p*rhoU_p.x + aphiv_n*rhoU_n.x + pFace*sf.x;
+        phiUpVal.y = aphiv_p*rhoU_p.y + aphiv_n*rhoU_n.y + pFace*sf.y;
+        phiUpVal.z = aphiv_p*rhoU_p.z + aphiv_n*rhoU_n.z + pFace*sf.z;
+        phiUpOut[face] = phiUpVal;
+        const scalar magSqU_p = Ux_p*Ux_p + Uy_p*Uy_p + Uz_p*Uz_p;
+        const scalar magSqU_n = Ux_n*Ux_n + Uy_n*Uy_n + Uz_n*Uz_n;
+        phiEpOut[face] = aphiv_p*(rho_p*(e_p + scalar(0.5)*magSqU_p) + p_p)
+                       + aphiv_n*(rho_n*(e_n + scalar(0.5)*magSqU_n) + p_n)
+                       + aSf_val*(p_p - p_n);
+        amaxSfOut[face] = amaxSfVal;
+        if (doCourant)
+        {
+            rate = amaxSfVal*dcOverMagSf[face];
+            adc = deltaCoeffs[face]*amaxSfVal;
+        }
+    }
+    if (doCourant)
+    {
+        // warp reduction (all lanes participate; inactive faces contribute 0)
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            rate = fmax(rate, __shfl_down_sync(0xffffffff, rate, off));
+            adc += __shfl_down_sync(0xffffffff, adc, off);
+        }
+        if ((threadIdx.x & 31) == 0)
+        {
+            atomicMaxNonNeg(maxRate, rate);
+            atomicAdd(sumAdc, adc);
+        }
+    }
+}
+
+// per-cell sound speed (initialisation; the update writes it every step afterwards)
+__global__ void soundSpeedKernel
+(
+    const label n, const scalar* __restrict__ psi, const scalar gamma, scalar* __restrict__ c
+)
+{
+    const label i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const scalar rPsi = scalar(1.0)/psi[i];
+    c[i] = sqrt(gamma*rPsi);            // legacy: sqrt(Cp/Cv*rPsi)
+}
+
+__global__ void dcOverMagSfKernel
+(
+    const label n, const scalar* __restrict__ dc, const scalar* __restrict__ magSf,
+    scalar* __restrict__ out
+)
+{
+    const label i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = dc[i]/magSf[i];
+}
+
+__global__ void halfInvVKernel(const label n, const scalar* __restrict__ V, scalar* __restrict__ out)
+{
+    const label i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = scalar(0.5)/V[i];
+}
+
 // ---------------------------------------------------------------------------
 // 2. boundary fluxes (one launch per patch)
 // ---------------------------------------------------------------------------
@@ -156,9 +306,9 @@ __global__ void courantCellSumKernel
     const label* __restrict__ losort,
     const label* __restrict__ losortStart,
     const scalar* __restrict__ amaxSf,
-    const scalar* __restrict__ V,
+    const scalar* __restrict__ halfInvV,
     unsigned long long* __restrict__ maxRate,
-    double* __restrict__ sums          // [0] sum(0.5*sum amaxSf) [1] sum(V)
+    double* __restrict__ sums          // [0] sum(0.5*sum amaxSf) [1] unused (sum V precomputed)
 )
 {
     const label c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -169,8 +319,7 @@ __global__ void courantCellSumKernel
         for (label f = ownStart[c]; f < ownStart[c+1]; ++f) s += amaxSf[f];
         for (label k = losortStart[c]; k < losortStart[c+1]; ++k) s += amaxSf[losort[k]];
         a = 0.5*s;
-        v = V[c];
-        r = a/v;
+        r = s*halfInvV[c];
     }
     const double bm = blockMax<BS>(r);
     __syncthreads();
@@ -222,6 +371,8 @@ __global__ void fusedUpdateKernel
     scalar* __restrict__ T,
     scalar* __restrict__ psi,
     scalar* __restrict__ p,
+    scalar* __restrict__ cOut,
+    const scalar gamma,
     const scalar rhoMin,
     const scalar eMin,
     const scalar Cv,
@@ -312,6 +463,10 @@ __global__ void fusedUpdateKernel
 
     rho[c] = r; rhoU[c] = ru; rhoE[c] = rE; U[c] = u; e[c] = ei;
     T[c] = Tc; psi[c] = psiNew;
+    {
+        const scalar rPsi = scalar(1.0)/psiNew;
+        cOut[c] = sqrt(gamma*rPsi);      // legacy order: sqrt(Cp/Cv * (1/psi))
+    }
     p[c] = P_FROM_NEW_PSI ? r/psiNew : r/psiOld;
 }
 
@@ -384,6 +539,10 @@ public:
     unsigned long long* dMax_;         // device, 1
     double* dSums_;                    // device, 2
     scalar Cv_, R_, gamma_;
+    scalar* c_;                        // device, nCells: sound speed (written by the update)
+    scalar* dcOverMagSf_;              // device, nIF
+    scalar* halfInvV_;                 // device, nCells
+    double sumMagSfInt_, sumV_;        // host constants for the mean Courant
 
     fusedStep(const fvMesh& mesh, const psiThermo& thermo)
     :
@@ -393,7 +552,9 @@ public:
         bStart_(nullptr), bFace_(nullptr),
         phiB_(nullptr), phiUpB_(nullptr), phiEpB_(nullptr),
         dMax_(nullptr), dSums_(nullptr),
-        Cv_(0), R_(0), gamma_(0)
+        Cv_(0), R_(0), gamma_(0),
+        c_(nullptr), dcOverMagSf_(nullptr), halfInvV_(nullptr),
+        sumMagSfInt_(0), sumV_(0)
     {
         // --- boundary CSR: cell -> concatenated boundary-face indices
         const label nP = mesh.boundary().size();
@@ -442,6 +603,33 @@ public:
         Cv_ = cv;
         R_ = cp - cv;
         gamma_ = cp/cv;
+        // --- per-face / per-cell constants
+        cudaMalloc((void**)&c_, nCells_*sizeof(scalar));
+        cudaMalloc((void**)&dcOverMagSf_, (nIF_ > 0 ? nIF_ : 1)*sizeof(scalar));
+        cudaMalloc((void**)&halfInvV_, nCells_*sizeof(scalar));
+        {
+            const int bs = 256;
+            dcOverMagSfKernel<<<(nIF_ + bs - 1)/bs, bs>>>
+            (
+                nIF_,
+                mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
+                mesh.magSf().getField().data(),
+                dcOverMagSf_
+            );
+            halfInvVKernel<<<(nCells_ + bs - 1)/bs, bs>>>
+            (
+                nCells_, mesh.V().getField().data(), halfInvV_
+            );
+            soundSpeedKernel<<<(nCells_ + bs - 1)/bs, bs>>>
+            (
+                nCells_, thermo.psi().getField().data(), gamma_, c_
+            );
+            std::vector<scalar> hm(nIF_), hv(nCells_);
+            cudaMemcpy(hm.data(), mesh.magSf().getField().data(), nIF_*sizeof(scalar), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hv.data(), mesh.V().getField().data(), nCells_*sizeof(scalar), cudaMemcpyDeviceToHost);
+            for (label i = 0; i < nIF_; ++i) sumMagSfInt_ += hm[i];
+            for (label i = 0; i < nCells_; ++i) sumV_ += hv[i];
+        }
         Info<< "fusedStep: " << nCells_ << " cells, " << nIF_ << " internal faces, "
             << nBF_ << " boundary faces; Cp " << cp << " Cv " << cv << " R " << R_
             << " gamma " << gamma_ << endl;
@@ -452,6 +640,7 @@ public:
         cudaFree(bStart_); cudaFree(bFace_);
         cudaFree(phiB_); cudaFree(phiUpB_); cudaFree(phiEpB_);
         cudaFree(dMax_); cudaFree(dSums_);
+        cudaFree(c_); cudaFree(dcOverMagSf_); cudaFree(halfInvV_);
     }
 
     //- 2. boundary fluxes for every patch
@@ -483,6 +672,53 @@ public:
         }
     }
 
+    //- 1+3. flux kernel; with faceDelta the Courant reduction is folded in
+    void flux
+    (
+        const fvMesh& mesh,
+        const volScalarField& rho, const volVectorField& rhoU,
+        const volScalarField& e, const volScalarField& psi,
+        surfaceScalarField& phi, surfaceVectorField& phiUp,
+        surfaceScalarField& phiEp, surfaceScalarField& amaxSf,
+        const bool isTadmor, const bool foldCourant
+    )
+    {
+        if (foldCourant)
+        {
+            cudaMemset(dMax_, 0, sizeof(unsigned long long));
+            cudaMemset(dSums_, 0, 2*sizeof(double));
+        }
+        const int bs = 256;
+        fluxCourantKernel<<<(nIF_ + bs - 1)/bs, bs>>>
+        (
+            rho.getField().data(),
+            reinterpret_cast<const vec3*>(rhoU.getField().data()),
+            e.getField().data(), psi.getField().data(), c_,
+            mesh.owner().data(), mesh.neighbour().data(),
+            reinterpret_cast<const vec3*>(mesh.Sf().getField().data()),
+            mesh.magSf().getField().data(),
+            mesh.surfaceInterpolation::deltaCoeffs().getField().data(),
+            dcOverMagSf_,
+            phi.getField().data(),
+            reinterpret_cast<vec3*>(phiUp.getField().data()),
+            phiEp.getField().data(), amaxSf.getField().data(),
+            nIF_, isTadmor ? 1 : 0, foldCourant ? 1 : 0, dMax_, dSums_
+        );
+    }
+
+    //- read back the folded faceDelta Courant: max rate and mean rate
+    scalar foldedCourant(scalar& meanRate)
+    {
+        unsigned long long bits = 0;
+        double sumAdc = 0;
+        cudaMemcpy(&bits, dMax_, sizeof(bits), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&sumAdc, dSums_, sizeof(double), cudaMemcpyDeviceToHost);
+        double mx;
+        memcpy(&mx, &bits, sizeof(mx));
+        meanRate = (sumMagSfInt_ > 0) ? sumAdc/sumMagSfInt_ : 0;
+        return mx;
+    }
+
     //- 3. Courant number: returns max rate (Co/dt); mean rate in meanRate
     scalar courantRate
     (
@@ -502,7 +738,7 @@ public:
                 mesh.lduAddr().losortAddr().data(),
                 mesh.lduAddr().losortStartAddr().data(),
                 amaxSf.getField().data(),
-                mesh.V().getField().data(),
+                halfInvV_,
                 dMax_, dSums_
             );
         }
@@ -523,7 +759,8 @@ public:
         cudaMemcpy(sums, dSums_, 2*sizeof(double), cudaMemcpyDeviceToHost);
         double mx;
         memcpy(&mx, &bits, sizeof(mx));
-        meanRate = (sums[1] > 0) ? sums[0]/sums[1] : 0;
+        meanRate = cellSum ? ((sumV_ > 0) ? sums[0]/sumV_ : 0)
+                           : ((sums[1] > 0) ? sums[0]/sums[1] : 0);
         return mx;
     }
 
@@ -560,7 +797,7 @@ public:
             rhoE.getField().data(), \
             reinterpret_cast<vec3*>(U.getField().data()), \
             e.getField().data(), T.getField().data(), psi.getField().data(), \
-            p.getField().data(), rhoMin, eMin, Cv_, R_, counts, bl
+            p.getField().data(), c_, gamma_, rhoMin, eMin, Cv_, R_, counts, bl
         if (bulletOn && pFromNewPsi)  fusedUpdateKernel<true,  true ><<<gs, bs>>>(FU_ARGS);
         else if (bulletOn)            fusedUpdateKernel<true,  false><<<gs, bs>>>(FU_ARGS);
         else if (pFromNewPsi)         fusedUpdateKernel<false, true ><<<gs, bs>>>(FU_ARGS);

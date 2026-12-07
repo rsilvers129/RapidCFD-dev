@@ -138,17 +138,19 @@ int main(int argc, char *argv[])
             surfaceVectorField& phiUpF = phiUpP();
 
             NVMARK("S1_flux");
-            launchFusedFluxKernelInviscidInlineC
+            fs.flux
             (
-                rho, rhoU, e, psi, fs.gamma_, mesh,
-                phi, phiUpF, phiEpF, amaxSfF, isTadmor
+                mesh, rho, rhoU, e, psi, phi, phiUpF, phiEpF, amaxSfF,
+                isTadmor, !courantCellSum
             );
             NVMARK("S2_boundaryFlux");
             fs.boundaryFluxes(mesh, rho, rhoU, U, p, e, phi);
 
             NVMARK("S3_courant");
             scalar meanRate = 0;
-            const scalar maxRate = fs.courantRate(mesh, amaxSfF, courantCellSum, meanRate);
+            const scalar maxRate = courantCellSum
+                ? fs.courantRate(mesh, amaxSfF, true, meanRate)
+                : fs.foldedCourant(meanRate);
             scalar CoNum = maxRate*runTime.deltaTValue();
             scalar meanCoNum = meanRate*runTime.deltaTValue();
             Info<< "Mean and max Courant Numbers = " << meanCoNum << " " << CoNum << endl;
